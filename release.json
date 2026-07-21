@@ -1,0 +1,18 @@
+{
+  "channel": "stable",
+  "latest_build": "3.5.8-linux",
+  "latest_release": "3.5.8-linux",
+  "status": "publishing_pending",
+  "source_commit": "21f28810267bc508fb0ba0053954c43a89863e42",
+  "release_tag": "connector-v3.5.8",
+  "artifacts": {
+    "linux_amd64": {
+      "name": "cytracks-gateway-linux-amd64",
+      "sha256": "3a6a0560cf6356c4db7d5ed3744fa4b6bba3c2a163e192042eea0f9da7595600"
+    },
+    "linux_arm64": {
+      "name": "cytracks-gateway-linux-arm64",
+      "sha256": "d583867585af28a084618c269cbbbe3b323640dadb9084a0da184990ebca8617"
+    }
+  }
+}
