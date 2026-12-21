@@ -24,14 +24,24 @@
 #
 # rc: 0 = so PASS/NA; 1 = algum FAIL; 2 = uso; 3 = sem FAIL, mas com NAO_MEDIDO.
 #
+# --exigir crl,ocsp (F-9d, t_9addd02e; revisao F-9c item 5): cada canal pedido
+# TEM de ser lido (estado good|revoked do MESMO serial do leaf, CRL assinada
+# pelo emissor, resposta OCSP verificada). NA, NAO_MEDIDO ou leitura falha num
+# canal exigido nao e PASS nem "diferenca de status". Com --exigir o rc muda:
+#   0 = canais exigidos lidos, concordam entre si e com --esperado;
+#   1 = SO status: tudo lido e verificado, os canais concordam entre si e o
+#       status e o OPOSTO de --esperado (a inversao do controle negativo);
+#   4 = leitura/transporte/cadeia/NA/divergencia entre canais: o controle
+#       nao vale (nem PASS nem FAIL de status).
+#
 # Uso:
 #   sonda-pki.sh --ca NOME --raiz raiz.pem [--intermediarias inter.pem] \
-#                --leaf leaf.pem --esperado good|revoked
+#                --leaf leaf.pem --esperado good|revoked [--exigir crl,ocsp]
 # Requisitos: bash, openssl 3, curl, getent, GNU date. Nenhum segredo entra
 # nem sai: so certificados publicos, CRL e resposta OCSP.
 set -uo pipefail
 
-CA="" RAIZ="" INTER="" LEAF="" ESPERADO=""
+CA="" RAIZ="" INTER="" LEAF="" ESPERADO="" EXIGIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ca) CA="$2"; shift 2 ;;
@@ -39,12 +49,17 @@ while [[ $# -gt 0 ]]; do
     --intermediarias) INTER="$2"; shift 2 ;;
     --leaf) LEAF="$2"; shift 2 ;;
     --esperado) ESPERADO="$2"; shift 2 ;;
+    --exigir) EXIGIR="$2"; shift 2 ;;
     *) echo "uso: argumento desconhecido: $1" >&2; exit 2 ;;
   esac
 done
 [[ -n "$CA" && -s "$RAIZ" && -s "$LEAF" ]] || { echo "uso: --ca, --raiz e --leaf obrigatorios" >&2; exit 2; }
 [[ "$ESPERADO" == good || "$ESPERADO" == revoked ]] || { echo "uso: --esperado good|revoked" >&2; exit 2; }
 [[ -z "$INTER" || -s "$INTER" ]] || { echo "uso: --intermediarias nao existe: $INTER" >&2; exit 2; }
+case "$EXIGIR" in ''|crl|ocsp|crl,ocsp|ocsp,crl) : ;; *) echo "uso: --exigir crl|ocsp|crl,ocsp" >&2; exit 2 ;; esac
+exige_crl=0 exige_ocsp=0
+[[ ",$EXIGIR," == *,crl,* ]] && exige_crl=1
+[[ ",$EXIGIR," == *,ocsp,* ]] && exige_ocsp=1
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 n_fail=0 n_nm=0
@@ -52,6 +67,9 @@ n_fail=0 n_nm=0
 # agregado REVOGACAO le isso, e nao so o ultimo estado lido (revisao 1: OCSP
 # fora do ar dava OCSP FAIL e, na linha seguinte, REVOGACAO PASS).
 crl_fail=0 crl_nm=0 ocsp_fail=0 ocsp_nm=0
+# FAIL de STATUS (lido, verificado, status diferente do esperado) contado a
+# parte: e o unico FAIL que o --exigir aceita como inversao valida (rc=1).
+crl_fail_status=0 ocsp_fail_status=0
 linha() { # CAP ESTADO detalhe
   printf '%-10s %-10s %s\n' "$1" "$2" "$3"
   case "$2" in FAIL) n_fail=$((n_fail + 1)) ;; NAO_MEDIDO) n_nm=$((n_nm + 1)) ;; esac
@@ -176,6 +194,7 @@ else
       linha CRL PASS "URI $u ($det): $fmt, verify OK, emissor confere, crlNumber=${num:-?}, nextUpdate=$prox, serial $serial -> $obs"
     else
       linha CRL FAIL "URI $u ($det): serial $serial -> $obs, esperado $ESPERADO (crlNumber=${num:-?})"
+      crl_fail_status=$((crl_fail_status + 1))
     fi
   done
 fi
@@ -210,6 +229,7 @@ else
       linha OCSP PASS "URI $u ($det): Response verify OK, status $st"
     else
       linha OCSP FAIL "URI $u ($det): Response verify OK, status ${st:-<vazio>}, esperado $ESPERADO"
+      [[ "$st" == good || "$st" == revoked ]] && ocsp_fail_status=$((ocsp_fail_status + 1))
     fi
   done
 fi
@@ -229,8 +249,30 @@ rotulo() { # estado uris n_fail n_nm
 }
 rot_crl="$(rotulo "$crl_estado" "$uris_cdp" "$crl_fail" "$crl_nm")"
 rot_ocsp="$(rotulo "$ocsp_estado" "$uris_ocsp" "$ocsp_fail" "$ocsp_nm")"
-det_rev="esperado $ESPERADO; CRL=$rot_crl OCSP=$rot_ocsp"
-if (( crl_fail + ocsp_fail > 0 )); then
+det_rev="esperado $ESPERADO; CRL=$rot_crl OCSP=$rot_ocsp; serial $serial"
+rc_exigir=""
+if [[ -n "$EXIGIR" ]]; then
+  # Canais exigidos: cada um TEM de ter estado lido (good|revoked).
+  faltam=""
+  (( exige_crl )) && [[ "$rot_crl" != good && "$rot_crl" != revoked ]] && faltam="$faltam CRL=$rot_crl"
+  (( exige_ocsp )) && [[ "$rot_ocsp" != good && "$rot_ocsp" != revoked ]] && faltam="$faltam OCSP=$rot_ocsp"
+  lidos=""
+  (( exige_crl )) && lidos="$lidos $rot_crl"
+  (( exige_ocsp )) && lidos="$lidos $rot_ocsp"
+  unicos="$(printf '%s\n' $lidos | sort -u | paste -sd, -)"
+  outras_falhas=$(( n_fail - crl_fail_status - ocsp_fail_status ))
+  if [[ -n "$faltam" ]]; then
+    linha REVOGACAO FAIL "$det_rev; motivo=LEITURA: canal exigido sem estado lido:$faltam (exigido: $EXIGIR)"; rc_exigir=4
+  elif (( outras_falhas > 0 )); then
+    linha REVOGACAO FAIL "$det_rev; motivo=OUTRA: $outras_falhas linha(s) FAIL que nao sao de status (cadeia, transporte, assinatura)"; rc_exigir=4
+  elif [[ "$unicos" == *,* ]]; then
+    linha REVOGACAO FAIL "$det_rev; motivo=DIVERGENCIA: os canais exigidos discordam entre si"; rc_exigir=4
+  elif [[ "$unicos" == "$ESPERADO" ]]; then
+    linha REVOGACAO PASS "$det_rev; canais exigidos ($EXIGIR) lidos e concordes"; rc_exigir=0
+  else
+    linha REVOGACAO FAIL "$det_rev; motivo=STATUS: canais exigidos ($EXIGIR) lidos, concordes e $unicos"; rc_exigir=1
+  fi
+elif (( crl_fail + ocsp_fail > 0 )); then
   linha REVOGACAO FAIL "$det_rev; metodo com FAIL (CRL=$crl_fail OCSP=$ocsp_fail linhas)"
 elif [[ "$rot_crl" == NA && "$rot_ocsp" == NA ]]; then
   linha REVOGACAO NA "a CA nao publica estado de revogacao ao cliente (leaf sem CRL DP e sem OCSP)"
@@ -242,7 +284,11 @@ else
   linha REVOGACAO FAIL "$det_rev"
 fi
 
-echo "# resumo ca=$CA fail=$n_fail nao_medido=$n_nm"
+echo "# resumo ca=$CA fail=$n_fail nao_medido=$n_nm${EXIGIR:+ exigir=$EXIGIR rc_exigir=$rc_exigir}"
+if [[ -n "$rc_exigir" ]]; then
+  (( rc_exigir == 0 && n_nm > 0 )) && exit 3
+  exit "$rc_exigir"
+fi
 (( n_fail > 0 )) && exit 1
 (( n_nm > 0 )) && exit 3
 exit 0
