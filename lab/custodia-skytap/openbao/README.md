@@ -43,8 +43,14 @@ No lin-svr01 isso e NAO MEDIDO: o ensaio no Mac usa 0644 por causa do bind do Do
    `python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["unseal_keys_b64"][0])' "$CUSTODIA_SEGREDOS/init.json" | cofre.sh unseal`.
    Saida esperada: `sealed=False`.
 4. `cofre.sh configurar`. Cria KV v2 com `cas_required`, PKI `byov-lab` com allowlist `delinea.lab`,
-   as politicas E5/E7 no prefixo do tenant e 4 tokens orfaos 0600.
+   as politicas E5/E7 no prefixo do tenant, a politica `atlas-hsm-pin` e 5 tokens orfaos 0600.
    Os tokens sao orfaos porque a revogacao do root revoga todos os filhos.
+   `tokens/hsm-pin.token` e do PIN do SoftHSM (`../hsm/hsm.sh pin-cofre` e `pin-runner`):
+   cria e le so em `kv/data/atlas-hsm/<tenant>/`, le a metadata desse prefixo, sem list,
+   sem update, sem delete. `atlas-gravacao` e `atlas-leitura` nao cobrem esse prefixo
+   (403 medido no lin-svr01 em 21/12; card t_c906620d).
+   O cofre criado antes desta politica nao a tem, e o root ja foi revogado: no LAB, `cofre.sh
+destruir --sim-apagar-o-cofre` e refazer do passo 1; em cliente, `bao operator generate-root` (NAO ensaiado).
 5. `cofre.sh revogar-root`. Revoga o root token e o apaga do `init.json`.
 6. O H1 tira a unseal key da VM e do chat. Depois disso, cada boot do cofre exige o passo 3.
 7. `cofre.sh binario "$RUNNER_VAULT_BIN" public/agent/vault/release.json linux_amd64`, depois `cofre.sh runner`.
@@ -64,7 +70,7 @@ Esse procedimento de renovacao NAO foi ensaiado.
 No host do cofre, depois da cerimonia:
 
 ```sh
-prova.sh antes           # escreve e le com as credenciais do Runner + negativos
+prova.sh antes           # escreve e le com as credenciais do Runner e do PIN do HSM + negativos
 docker compose -f compose.yaml restart openbao
 prova.sh selado          # selado recusa leitura com token valido (503)
 <unseal pelo stdin>

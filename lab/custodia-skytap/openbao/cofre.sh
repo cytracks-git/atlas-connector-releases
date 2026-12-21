@@ -4,7 +4,7 @@
 #   cofre.sh subir         sobe o OpenBao (volume nomeado, TLS)
 #   cofre.sh init          init 1/1; grava init.json 0600 em CUSTODIA_SEGREDOS; nao imprime
 #   cofre.sh unseal        le a unseal key do STDIN (nunca argv) e desela
-#   cofre.sh configurar    audit, KV v2 cas, PKI BYOV, politicas E5/E7, tokens do Runner
+#   cofre.sh configurar    audit, KV v2 cas, PKI BYOV, politicas E5/E7 e do PIN do HSM, tokens
 #   cofre.sh revogar-root  revoga o root token e o apaga do init.json
 #   cofre.sh binario <arquivo> <release.json> <linux_amd64|linux_arm64>
 #   cofre.sh runner        sobe o Runner-Vault (compose.runner.yaml) na rede do cofre
@@ -102,16 +102,24 @@ $LS" bao_tok "$R" policy write atlas-wrap-issuer - >/dev/null
     bao_tok "$R" policy write atlas-wrap-only - >/dev/null
   BAO_STDIN="path \"pki/issue/byov-lab\" { capabilities = [\"update\"] }
 $LS" bao_tok "$R" policy write atlas-pki-byov - >/dev/null
+  # PIN do SoftHSM (F-8, hsm.sh pin-cofre e pin-runner; card t_c906620d). Prefixo
+  # PROPRIO, atlas-hsm/<tenant>/: medido no lin-svr01 em 21/12, atlas-gravacao
+  # tomava 403 ali, e atlas-leitura exige wrap, que o pin-runner nao usa. Nenhuma
+  # das duas foi afrouxada. create (sem update: o PIN nao e sobrescrito) e read
+  # do dado, read da metadata. Sem list, sem delete, nenhum outro prefixo.
+  BAO_STDIN="path \"kv/data/atlas-hsm/${TENANT}/*\" { capabilities = [\"create\", \"read\"] }
+path \"kv/metadata/atlas-hsm/${TENANT}/*\" { capabilities = [\"read\"] }
+$LS" bao_tok "$R" policy write atlas-hsm-pin - >/dev/null
   # orphan=true: o token criado pelo root e FILHO dele, e `revogar-root` revoga
   # a arvore inteira. Medido no ensaio rodada 3: os 4 tokens morreram com o root
   # e todo pedido do Runner tomou 403 (inclusive o PKI). Orfao sobrevive.
-  for p in atlas-leitura atlas-gravacao atlas-wrap-issuer atlas-pki-byov; do
+  for p in atlas-leitura atlas-gravacao atlas-wrap-issuer atlas-pki-byov atlas-hsm-pin; do
     bao_tok "$R" write "auth/token/roles/$p" allowed_policies="$p" token_no_default_policy=true orphan=true >/dev/null
   done
   bao_tok "$R" write auth/token/roles/atlas-wrap-only allowed_policies=atlas-wrap-only orphan=true \
     renewable=false token_ttl=120 token_explicit_max_ttl=120 token_num_uses=1 token_no_default_policy=true >/dev/null
   install -d -m 0700 "$CUSTODIA_SEGREDOS/tokens" "$CUSTODIA_SEGREDOS/runner-estado"
-  for par in leitura:atlas-leitura gravacao:atlas-gravacao emissora:atlas-wrap-issuer pki-byov:atlas-pki-byov; do
+  for par in leitura:atlas-leitura gravacao:atlas-gravacao emissora:atlas-wrap-issuer pki-byov:atlas-pki-byov hsm-pin:atlas-hsm-pin; do
     f="$CUSTODIA_SEGREDOS/tokens/${par%%:*}.token"
     [ -s "$f" ] && continue
     ( umask 077; bao_tok "$R" token create -role="${par#*:}" -field=token | tr -d '\r\n' > "$f"; echo >> "$f" )
@@ -135,7 +143,7 @@ open(sys.argv[1], "w").write(json.dumps(c, indent=2) + "\n")' \
     chown -R "$RUID:$RGID" "$CUSTODIA_SEGREDOS/tokens" "$CUSTODIA_SEGREDOS/runner-estado" ||
       { log "chown para $RUID falhou: rode como root (sudo) no host do cofre"; exit 2; }
   fi
-  log "configurado: audit file, kv v2 cas_required, pki byov-lab, 5 politicas, 4 tokens 0600"
+  log "configurado: audit file, kv v2 cas_required, pki byov-lab, 6 politicas, 5 tokens 0600"
   ;;
 revogar-root)
   R="$(root_arq)"

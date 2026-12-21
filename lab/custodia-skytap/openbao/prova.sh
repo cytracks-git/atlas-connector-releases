@@ -51,15 +51,18 @@ saude() {
   local s; s="$(printf '\n' | cli status -format=json)"
   echo "initialized=$(printf '%s' "$s" | campo initialized) sealed=$(printf '%s' "$s" | campo sealed) version=$(printf '%s' "$s" | campo version) storage=$(printf '%s' "$s" | campo storage_type)"
 }
+ler_pin() { # <caminho kv/data/...> -> sha do user_pin, lendo SEM wrap, como o hsm.sh pin-runner
+  tok hsm-pin | cli read -format=json "$1" | campo data data user_pin | tr -d '\r\n' | sha
+}
 ler_wrap() { # <caminho> -> sha do valor, lendo como o Runner: wrap 120 s + unwrap
   local w; w="$(tok leitura | cli read -wrap-ttl=120s -field=wrapping_token "kv/data/$1")"
   printf '%s\n' "$w" | cli unwrap -format=json | campo data data key | tr -d '\r\n' | sha
 }
-# Os 4 tokens do Runner vivos, so com a propria politica, e orfaos (sobrevivem
+# Os 5 tokens vivos, so com a propria politica, e orfaos (sobrevivem
 # a revogacao do root). Mostra politica, orfao e TTL restante; nunca o token.
 tokens_vivos() {
   local par t p
-  for par in leitura:atlas-leitura gravacao:atlas-gravacao emissora:atlas-wrap-issuer pki-byov:atlas-pki-byov; do
+  for par in leitura:atlas-leitura gravacao:atlas-gravacao emissora:atlas-wrap-issuer pki-byov:atlas-pki-byov hsm-pin:atlas-hsm-pin; do
     t="$(tok "${par%%:*}" | cli read -format=json auth/token/lookup-self)"
     p="policies=$(printf '%s' "$t" | campo data policies) orphan=$(printf '%s' "$t" | campo data orphan)"
     espera "$1 token ${par%%:*}" "(ttl restante $(printf '%s' "$t" | campo data ttl)s)" "policies=['${par#*:}'] orphan=True" "$p"
@@ -95,10 +98,27 @@ antes)
   case "$p" in ??:*) ok "P4 PKI BYOV emitiu f6.delinea.lab serial ${p:0:11}...";; *) erro "P4 PKI: $(printf '%s' "$r" | codigo)";; esac
   espera N7 "PKI recusa nome fora da allowlist" "Code: 400 em pki/issue/byov-lab" "$(tok pki-byov | cli write pki/issue/byov-lab common_name=evil.example.com ttl=1h | codigo)"
   espera N9 "token de leitura emitindo no PKI" "Code: 403 em pki/issue/byov-lab" "$(tok leitura | cli write pki/issue/byov-lab common_name=f6.delinea.lab ttl=1h | codigo)"
+  # PIN do SoftHSM (atlas-hsm-pin, card t_c906620d): prefixo proprio, um token
+  # que cria e le o PIN e nada mais. Os negativos conferem o caminho da recusa.
+  PA="kv/data/atlas-hsm/${CUSTODIA_TENANT}/${NONCE}"; PM="kv/metadata/atlas-hsm/${CUSTODIA_TENANT}/${NONCE}"
+  PIN="$(openssl rand -hex 16)"; pe="$(printf '%s' "$PIN" | sha)"
+  r="$({ tok hsm-pin; printf '{"options":{"cas":0},"data":{"user_pin":"%s"}}\n' "$PIN"; } | cli write -format=json "$PA" -)"
+  v="$(printf '%s' "$r" | campo data version)"; [ "$v" = "1" ] && ok "H1 hsm-pin (atlas-hsm-pin) criou ${PA} versao=$v" || erro "H1 hsm-pin criando: $(printf '%s' "$r" | codigo)"
+  m="$(tok hsm-pin | cli read -format=json "$PM" | campo data current_version)"
+  [ "$m" = "1" ] && ok "H2 hsm-pin le a metadata: current_version=$m" || erro "H2 metadata do PIN: $m"
+  h="$(ler_pin "$PA")"; [ "$h" = "$pe" ] && ok "H3 hsm-pin le o PIN sem wrap, como o pin-runner (sha256[:16] $h)" || erro "H3 leitura do PIN: $h != $pe"
+  espera HN1 "hsm-pin lendo o dado do Runner (atlas/<tenant>)" "Code: 403 em $D" "$(tok hsm-pin | cli read "$D" | codigo)"
+  espera HN2 "hsm-pin gravando em atlas/<tenant>" "Code: 403 em kv/data/atlas/${CUSTODIA_TENANT}/${NONCE}-pin" "$({ tok hsm-pin; echo '{"options":{"cas":0},"data":{"key":"x"}}'; } | cli write "kv/data/atlas/${CUSTODIA_TENANT}/${NONCE}-pin" - | codigo)"
+  espera HN3 "atlas-gravacao gravando no prefixo atlas-hsm (segue sem cobertura)" "Code: 403 em ${PA}-g" "$({ tok gravacao; echo '{"options":{"cas":0},"data":{"user_pin":"x"}}'; } | cli write "${PA}-g" - | codigo)"
+  espera HN4 "atlas-leitura lendo o PIN com wrap" "Code: 403 em $PA" "$(tok leitura | cli read -wrap-ttl=120s "$PA" | codigo)"
+  espera HN5 "hsm-pin sobrescrevendo o PIN (cas=1, sem update)" "Code: 403 em $PA" "$({ tok hsm-pin; echo '{"options":{"cas":1},"data":{"user_pin":"outro"}}'; } | cli write "$PA" - | codigo)"
+  espera HN6 "hsm-pin lendo atlas-hsm de outro tenant" "Code: 403 em kv/data/atlas-hsm/00000000-0000-4000-8000-000000000000/${NONCE}" "$(tok hsm-pin | cli read "kv/data/atlas-hsm/00000000-0000-4000-8000-000000000000/${NONCE}" | codigo)"
+  espera HN7 "hsm-pin listando o prefixo" "Code: 403 em kv/metadata/atlas-hsm/${CUSTODIA_TENANT}" "$(tok hsm-pin | cli list "kv/metadata/atlas-hsm/${CUSTODIA_TENANT}" | codigo | sed 's/?list=true$//; s/\/$//')"
+  espera HN8 "hsm-pin apagando o PIN" "Code: 403 em $PA" "$(tok hsm-pin | cli delete "$PA" | codigo)"
   CA="$(ca_pki)"
-  python3 -c 'import json,sys; json.dump({"alvo": sys.argv[2], "sha": sys.argv[3], "ca": sys.argv[4]}, open(sys.argv[1], "w"))' "$EST" "$ALVO" "$e" "$CA"
+  python3 -c 'import json,sys; json.dump({"alvo": sys.argv[2], "sha": sys.argv[3], "ca": sys.argv[4], "pin_alvo": sys.argv[5], "pin_sha": sys.argv[6]}, open(sys.argv[1], "w"))' "$EST" "$ALVO" "$e" "$CA" "$PA" "$pe"
   chmod 600 "$EST"
-  ok "P5 estado da prova: alvo=${ALVO} ca_pki_sha256=${CA:0:23}..."
+  ok "P5 estado da prova: alvo=${ALVO} pin=${PA} ca_pki_sha256=${CA:0:23}..."
   ;;
 selado)
   s="$(saude)"; case "$s" in *"sealed=True"*) ok "S0 apos restart: $s";; *) erro "S0 nao selou: $s";; esac
@@ -114,6 +134,7 @@ depois)
   [ "$m" = "1" ] && ok "D1 kv/data/${ALVO} sobreviveu: current_version=$m" || erro "D1 metadata: $m"
   h="$(ler_wrap "$ALVO")"; [ "$h" = "$(campo sha < "$EST")" ] && ok "D2 valor igual ao de antes (sha256[:16] $h)" || erro "D2 valor: $h"
   CA="$(ca_pki)"; [ "$CA" = "$(campo ca < "$EST")" ] && ok "D3 CA do PKI igual (sha256 ${CA:0:23}...)" || erro "D3 CA do PKI: ${CA:-vazio}"
+  h="$(ler_pin "$(campo pin_alvo < "$EST")")"; [ "$h" = "$(campo pin_sha < "$EST")" ] && ok "D4 PIN do HSM sobreviveu (sha256[:16] $h)" || erro "D4 PIN do HSM: $h"
   ;;
 *) sed -n 2,9p "$0"; exit 2 ;;
 esac

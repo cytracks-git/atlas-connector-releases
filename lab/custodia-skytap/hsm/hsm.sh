@@ -7,6 +7,7 @@
 #   hsm.sh pin-cofre      grava SO-PIN e PIN no OpenBao (KV v2, cas=0), confere
 #                         por hash e apaga as copias locais: o cofre vira a fonte
 #   hsm.sh pin-runner     materializa o PIN do cofre no pin_file 0600 do Runner
+#                         (os dois usam tokens/hsm-pin.token do cofre.sh configurar)
 #   hsm.sh configurar-runner   escreve runner-hsm.json (perfil p11-kit)
 #   hsm.sh binario <arquivo> <release.json> <linux_amd64|linux_arm64>
 #   hsm.sh destruir --sim-apagar-o-hsm   apaga conteineres e volumes POR NOME
@@ -41,6 +42,13 @@ cofre_req() {
     if [ -s /tmp/corpo ]; then set -- "$@" --data-binary @/tmp/corpo; fi
     exec curl -sS --fail-with-body --cacert /ca.crt -H @/tmp/h -X "$@"' sh "$1" "$COFRE_ADDR/v1/$2"
 }
+# Token do PIN: o 5o token do `cofre.sh configurar` (politica atlas-hsm-pin,
+# create+read so em kv/data/atlas-hsm/<tenant>/*). atlas-gravacao e
+# atlas-leitura NAO cobrem este prefixo (403 medido no lin-svr01, 21/12; card
+# t_c906620d). As variaveis so sobrescrevem o caminho do arquivo.
+TOKEN_PIN="$CUSTODIA_SEGREDOS/tokens/hsm-pin.token"
+COFRE_TOKEN_FILE="${COFRE_TOKEN_FILE:-$TOKEN_PIN}"
+COFRE_LEITURA_FILE="${COFRE_LEITURA_FILE:-$TOKEN_PIN}"
 caminho_pin() { printf 'kv/data/atlas-hsm/%s/softhsm-%s' "${CUSTODIA_TENANT:?tenant uuid do lab}" "$LABEL"; }
 
 case "${1:-}" in
@@ -72,7 +80,8 @@ subir)
   dc exec -T hsm stat -c 'socket=%n modo=%A dono=%u' /run/p11/p11.sock
   ;;
 pin-cofre)
-  S="$CUSTODIA_SEGREDOS/hsm"; : "${COFRE_TOKEN_FILE:?token de gravacao do cofre, arquivo 0600}"
+  S="$CUSTODIA_SEGREDOS/hsm"
+  [ -s "$COFRE_TOKEN_FILE" ] || { log "falta o token do PIN $COFRE_TOKEN_FILE (cofre.sh configurar)"; exit 2; }
   for f in so.pin user.pin; do [ -s "$S/$f" ] || { log "falta $S/$f"; exit 2; }; done
   CAM="$(caminho_pin)"
   # cas=0: so cria. Se o segredo ja existe, o cofre recusa e nada e sobrescrito.
@@ -80,7 +89,7 @@ pin-cofre)
     python3 -c 'import json,sys; print(json.dumps({"options": {"cas": 0}, "data": {"so_pin": open(sys.argv[1]).read().strip(), "user_pin": open(sys.argv[2]).read().strip()}}))' "$S/so.pin" "$S/user.pin"
   } | cofre_req POST "$CAM" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print("gravado versao=%s" % d["version"])'
   # Confere POR HASH (o PIN nao aparece) antes de apagar a copia local.
-  lido="$(tok "${COFRE_LEITURA_FILE:-$COFRE_TOKEN_FILE}" | cofre_req GET "$CAM" |
+  lido="$(tok "$COFRE_LEITURA_FILE" | cofre_req GET "$CAM" |
     python3 -c 'import hashlib,json,sys; d=json.load(sys.stdin)["data"]["data"]; print(hashlib.sha256((d["so_pin"]+":"+d["user_pin"]).encode()).hexdigest())')"
   local_h="$(python3 -c 'import hashlib,sys; print(hashlib.sha256((open(sys.argv[1]).read().strip()+":"+open(sys.argv[2]).read().strip()).encode()).hexdigest())' "$S/so.pin" "$S/user.pin")"
   [ "$lido" = "$local_h" ] || { log "PIN lido do cofre DIVERGE do local; copia local mantida"; exit 2; }
@@ -88,7 +97,7 @@ pin-cofre)
   log "PIN no cofre em $CAM (hash confere); copias locais apagadas"
   ;;
 pin-runner)
-  : "${COFRE_LEITURA_FILE:?token de leitura do PIN, arquivo 0600}"
+  [ -s "$COFRE_LEITURA_FILE" ] || { log "falta o token do PIN $COFRE_LEITURA_FILE (cofre.sh configurar)"; exit 2; }
   install -d -m 0700 "$CUSTODIA_SEGREDOS/runner-hsm"
   P="$CUSTODIA_SEGREDOS/runner-hsm/pin"
   ( umask 077; tok "$COFRE_LEITURA_FILE" | cofre_req GET "$(caminho_pin)" |
