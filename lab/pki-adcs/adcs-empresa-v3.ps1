@@ -18,8 +18,8 @@
 #  (e) leaf de teste (template WebServer JA publicado) com CDP/AIA conferidos
 #      no proprio certificado; revogacao e CRL por HTTP com o MESMO serial;
 #  (f) rollback (adcs-empresa-desfazer-v3.ps1): restaura o valor original de
-#      cada um dos tres valores que ESTE script mudou, se o atual ainda e o
-#      gravado por ele; apaga so arquivo que ele criou e que nao mudou.
+#      cada um dos tres valores que ESTE script mudou (situacao registrada e
+#      atual = gravado). Nao apaga arquivo nenhum.
 #
 # NAO FAZ (proibido pelo card): escrever no AD (Configuration, template, ACL),
 # publicar ou retirar template da CA, instalar ou remover funcao (Online
@@ -28,12 +28,24 @@
 # A chave do leaf de teste nasce em memoria (efemera) e nunca vai para um
 # repositorio de chaves: nao ha chave para apagar depois.
 #
+# Rodada 2 (REPROVA 16178 do revisor, NO-GO 16176 do CISO no par
+# 3bfed3fe/64f064a4): todo destino de ESCRITA da CA (flag 1 ou 64 em
+# CRLPublicationURLs/CACertPublicationURLs) tem de ser arquivo direto na pasta
+# canonica; o certutil -crl publica em TODOS os destinos configurados, entao
+# uma entrada ldap/UNC/outra pasta com flag 1 faz o script RECUSAR (a CA de
+# empresa traz ldap com flag 1 por padrao: remover entrada esta fora do escopo).
+# Estado completo (3 valores exatos, alvo recalculado) em pasta com ACL so de
+# Administradores/SYSTEM. HTTP sem redirect. Vdir, destinos e leaf relidos
+# imediatamente antes de cada escrita, -crl e -revoke. Journal do desfazer
+# antes da 1a restauracao, fechado so depois de restart e -crl.
+#
 # Antes de QUALQUER escrita (RECUSADO, rc=2): host DC01 no dominio
 # delinea.lab, CA "Delinea Lab Issuing CA" Enterprise Root autoassinada com
-# um so certificado, sha256 igual ao -CaSha256, estado.json coerente, nenhuma
-# pasta de estado do v1/v2, listas de publicacao validas (http SO a nossa
-# entrada exata em dc01.delinea.lab), CRLDeltaPeriodUnits legivel, nomes
-# publicados sem '+' nem '%', vdir CertEnroll canonico.
+# um so certificado, sha256 igual ao -CaSha256, estado.json completo, coerente
+# e protegido, nenhuma pasta de estado do v1/v2, listas de publicacao validas
+# (http SO a nossa entrada exata em dc01.delinea.lab; escrita SO na pasta
+# canonica), CRLDeltaPeriodUnits legivel, nomes publicados sem '+' nem '%',
+# vdir CertEnroll canonico, sem desvio (reparse point) no caminho.
 #
 # Acoes (-Acao): Estado (so le) | Publicar (a-d) | EmitirTeste (e, antes) |
 # Revogar (e, depois).
@@ -52,7 +64,7 @@ param(
 $ErrorActionPreference = "Stop"
 $script:Falhas = 0
 $script:NaoMedido = 0
-$script:Versao = "f9g-v3"
+$script:Versao = "f9g-v3.1"
 # Alvo UNICO. Constantes: nenhum parametro aponta outro alvo.
 $script:LabComputador = "DC01"
 $script:LabDominio = "delinea.lab"
@@ -84,6 +96,15 @@ $script:OidCaIssuers = "2B06010505073002" # 1.3.6.1.5.5.7.48.2 id-ad-caIssuers
 $script:OidFreshest = "551D2E"         # 2.5.29.46 Freshest CRL (delta)
 $script:OidSki = "551D0E"              # 2.5.29.14 Subject Key Identifier
 $script:OidAki = "551D23"              # 2.5.29.35 Authority Key Identifier
+# Bits de publicacao que fazem a CA ESCREVER no destino (certsrv.h):
+# CSURL_SERVERPUBLISH (1) e CSURL_SERVERPUBLISHDELTA (64).
+$script:BitsEscrita = 65
+# Os tres valores que o v3 pode mudar, com o tipo. Nada alem disto.
+$script:ValoresDoV3 = [ordered]@{ CRLPublicationURLs = "multi"; CACertPublicationURLs = "multi"; CRLDeltaPeriodUnits = "dword" }
+$script:Situacoes = @("original", "intencao", "gravado", "restaurando", "restaurado")
+# Pasta de estado: so Administradores (S-1-5-32-544) e SYSTEM (S-1-5-18).
+$script:SidsEstado = @("S-1-5-32-544", "S-1-5-18")
+$script:LeafCn = "m100-f9g-revogar.delinea.lab"
 
 # ---------------------------------------------------------------------------
 # Funcoes puras (sem efeito no host). O teste offline as carrega com
@@ -112,11 +133,27 @@ function Split-Entrada([string]$Entrada) {
   New-Object PSObject -Property @{ Flags = [int]$Matches[1]; Local = $Matches[2] }
 }
 
+function Test-DestinoCanonico([string]$Local) {
+  # Destino de ESCRITA: so arquivo direto na pasta canonica (a que o vdir
+  # serve). ldap:, UNC (\\host\...), file:, outra pasta, subpasta ou '..'
+  # devolvem a divergencia.
+  $i = $Local.LastIndexOf("\")
+  if ($i -lt 1) { return "nao e caminho local de arquivo" }
+  $pasta = [Environment]::ExpandEnvironmentVariables($Local.Substring(0, $i)).TrimEnd("\")
+  $nome = $Local.Substring($i + 1)
+  $can = [Environment]::ExpandEnvironmentVariables($script:CertEnroll).TrimEnd("\")
+  if ($pasta -ine $can) { return "pasta '$($Local.Substring(0, $i))' nao e a canonica '$($script:CertEnroll)'" }
+  if ($nome -eq "" -or $nome -eq "." -or $nome -eq ".." -or $nome.IndexOfAny([char[]]@('/', ':', '*', '?', '"', '<', '>', '|')) -ge 0) { return "nome de arquivo '$nome' invalido" }
+  ""
+}
+
 function Test-Publicacao([string[]]$Atual, [string]$Desejada) {
-  # Valida a lista ANTES de configurar. Devolve divergencias (vazio = ok).
-  # So aceita http/https se for EXATAMENTE a nossa entrada: qualquer outra URL
-  # web (outro host, outras flags, outro caminho) e estado ambiguo ou destino
-  # fora do lab, e o script recusa em vez de misturar.
+  # Valida a lista ANTES de configurar e antes de cada -crl. Devolve
+  # divergencias (vazio = ok). So aceita http/https se for EXATAMENTE a nossa
+  # entrada. Toda entrada com bit de escrita (1 ou 64) tem de ter destino na
+  # pasta canonica: o certutil -crl escreve em TODOS os destinos com esses
+  # bits, entao ldap (AD Configuration), UNC ou outra pasta seria escrita fora
+  # do escopo. Entrada sem bit de escrita (so ponteiro no certificado) passa.
   $d = New-Object System.Collections.ArrayList
   $nossas = 0
   foreach ($e in @($Atual)) {
@@ -124,7 +161,11 @@ function Test-Publicacao([string[]]$Atual, [string]$Desejada) {
     if ($e.Contains('\n') -or $e.Contains('"')) { [void]$d.Add("entrada nao representavel no certutil -setreg: '$e'"); continue }
     try { $p = Split-Entrada $e } catch { [void]$d.Add($_.Exception.Message); continue }
     if ($e -ceq $Desejada) { $nossas++; continue }
-    if ($p.Local -match "^\s*https?://") { [void]$d.Add("URL web que nao e a deste script: '$e'") }
+    if ($p.Local -match "^\s*https?://") { [void]$d.Add("URL web que nao e a deste script: '$e'"); continue }
+    if (($p.Flags -band $script:BitsEscrita) -ne 0) {
+      $m = Test-DestinoCanonico $p.Local
+      if ($m) { [void]$d.Add("destino de escrita (flags $($p.Flags)) fora da pasta canonica: '$e' ($m)") }
+    }
   }
   if ($nossas -gt 1) { [void]$d.Add("entrada '$Desejada' repetida ($nossas vezes)") }
   # Sem virgula: quem chama embrulha em @().
@@ -435,6 +476,8 @@ function Test-FatosDoLab($F) {
   elseif ($esp -ne (Format-Sha $F.CaSha256)) { [void]$d.Add("sha256 da CA $($F.CaSha256) difere do -CaSha256 informado") }
   foreach ($p in @($F.PastasAntigasPresentes)) { if ($p) { [void]$d.Add("pasta de estado do v1/v2 presente ($p): o v2 (NO-GO) pode ter rodado; conferir a mao") } }
   $e = $F.Estado
+  foreach ($x in @(Test-RegrasAcl $F.AclPasta "pasta de estado")) { if ($F.PastaExiste) { [void]$d.Add($x) } }
+  foreach ($x in @(Test-RegrasAcl $F.AclEstado "estado.json" $false)) { if ($null -ne $e) { [void]$d.Add($x) } }
   if ($null -ne $e) {
     if ("$($e.versao)" -cne $script:Versao) { [void]$d.Add("estado.json de versao '$($e.versao)', esperado $($script:Versao)") }
     if ("$($e.host)" -ine "$($F.Computador)") { [void]$d.Add("estado.json do host '$($e.host)'") }
@@ -466,6 +509,8 @@ function Test-PreConfig($Ca, $Est, [string[]]$VdirSaida, $VdirRc) {
     # Sem estado: a CA ainda nao pode ter a nossa entrada (quem pos?).
     if (@($Ca.Cdp) -ccontains $script:EntradaCdp -or @($Ca.Aia) -ccontains $script:EntradaAia) { [void]$d.Add("CA ja tem a entrada http deste script sem estado.json (estado ambiguo)") }
   } else {
+    foreach ($x in @(Test-EstadoCompleto $Est)) { [void]$d.Add($x) }
+    if ($null -ne $Est.desfazer) { [void]$d.Add("estado.json com rollback iniciado ou concluido: Publicar nao reaplica (conferir a mao)") }
     foreach ($x in @(Test-EstadoCoerente $Est $Ca)) { [void]$d.Add($x) }
   }
   $d.ToArray()
@@ -481,23 +526,100 @@ function Get-ValorAtual($Ca, [string]$Nome) {
 }
 
 function Test-EstadoCoerente($Est, $Ca) {
-  # Cada valor registrado tem de estar no original ou no gravado por nos.
+  # Cada valor registrado tem de estar no original ou no gravado por nos. Igual
+  # ao gravado sem intencao registrada (situacao original) e autoria inferida
+  # por igualdade: ambiguo, recusa.
   $d = New-Object System.Collections.ArrayList
   foreach ($v in @($Est.valores)) {
     if (-not (Test-ListaPlana $v.original) -or -not (Test-ListaPlana $v.gravado)) { [void]$d.Add("estado.json: $($v.nome) nao e lista plana"); continue }
     $at = Get-ValorAtual $Ca "$($v.nome)"
-    if (-not (Test-ListaIgual $at @($v.original)) -and -not (Test-ListaIgual $at @($v.gravado))) {
+    $eOrig = Test-ListaIgual $at @($v.original); $eGrav = Test-ListaIgual $at @($v.gravado)
+    if (-not $eOrig -and -not $eGrav) {
       [void]$d.Add("$($v.nome) mudou fora deste script: atual [" + (@($at) -join " | ") + "]")
+    } elseif ($eGrav -and -not $eOrig -and "$($v.situacao)" -ceq "original") {
+      [void]$d.Add("$($v.nome) ja esta no valor gravado sem intencao registrada (situacao original): autoria nao provada")
     }
   }
   $d.ToArray()
 }
 
+function Test-EstadoCompleto($Est) {
+  # O estado.json tem de ter EXATAMENTE os tres valores do v3, cada um uma vez,
+  # com o tipo certo, listas planas, original legivel, gravado = alvo
+  # RECALCULADO do original e situacao conhecida. valores=[] ou faltando um
+  # nome: recusa (parecer 16176 item 4, REPROVA 16178 item 2).
+  $d = New-Object System.Collections.ArrayList
+  if ($null -eq $Est) { [void]$d.Add("sem estado.json"); return $d.ToArray() }
+  $vals = @($Est.valores | Where-Object { $null -ne $_ })
+  if ($vals.Count -ne $script:ValoresDoV3.Count) { [void]$d.Add("estado.json com $($vals.Count) valor(es), esperado exatamente $($script:ValoresDoV3.Count)") }
+  foreach ($nome in @($script:ValoresDoV3.Keys)) {
+    $tipo = $script:ValoresDoV3[$nome]
+    $m = @($vals | Where-Object { "$($_.nome)" -ceq $nome })
+    if ($m.Count -ne 1) { [void]$d.Add("estado.json: $nome aparece $($m.Count) vez(es), esperado 1"); continue }
+    $v = $m[0]
+    if ("$($v.tipo)" -cne $tipo) { [void]$d.Add("estado.json: $nome com tipo '$($v.tipo)', esperado $tipo"); continue }
+    if (-not (Test-ListaPlana $v.original) -or -not (Test-ListaPlana $v.gravado)) { [void]$d.Add("estado.json: $nome nao e lista plana"); continue }
+    if ($script:Situacoes -cnotcontains "$($v.situacao)") { [void]$d.Add("estado.json: $nome com situacao '$($v.situacao)' desconhecida") }
+    $orig = @($v.original)
+    if ($tipo -eq "dword") {
+      if ($orig.Count -ne 1 -or (Test-Delta "$($orig[0])")) { [void]$d.Add("estado.json: $nome original ilegivel") }
+      $alvo = @("0")
+    } else {
+      if ($orig.Count -lt 1) { [void]$d.Add("estado.json: $nome original vazio") }
+      $ent = $(if ($nome -ceq "CRLPublicationURLs") { $script:EntradaCdp } else { $script:EntradaAia })
+      $alvo = [string[]](Get-ListaAlvo $orig $ent)
+    }
+    if (-not (Test-ListaIgual @($v.gravado) $alvo)) { [void]$d.Add("estado.json: $nome gravado difere do alvo recalculado do original") }
+  }
+  if ($Est.restartPendente -isnot [bool]) { [void]$d.Add("estado.json: restartPendente nao e booleano") }
+  $d.ToArray()
+}
+
+function Test-EstadoAplicado($Est, $Ca) {
+  # EmitirTeste/Revogar so depois de um Publicar COMPLETO: estado completo,
+  # valores no gravado com autoria registrada, sem restart pendente, fase
+  # publicado_utc confirmada e nenhum rollback iniciado.
+  $d = New-Object System.Collections.ArrayList
+  if ($null -eq $Est) { [void]$d.Add("sem estado.json: rode -Acao Publicar antes"); return $d.ToArray() }
+  $completo = @(Test-EstadoCompleto $Est)
+  foreach ($x in $completo) { [void]$d.Add($x) }
+  if ($d.Count -gt 0) { return $d.ToArray() }
+  foreach ($v in @($Est.valores)) {
+    if (-not (Test-ListaIgual (Get-ValorAtual $Ca "$($v.nome)") @($v.gravado))) { [void]$d.Add("$($v.nome) nao esta no valor configurado: rode -Acao Publicar antes") }
+    elseif ("$($v.situacao)" -cne "gravado" -and -not (Test-ListaIgual @($v.original) @($v.gravado))) { [void]$d.Add("$($v.nome) no gravado com situacao '$($v.situacao)': autoria nao confirmada") }
+  }
+  if ($Est.restartPendente) { [void]$d.Add("restart do CertSvc pendente: rode -Acao Publicar antes") }
+  if ([string]::IsNullOrEmpty("$($Est.publicado_utc)")) { [void]$d.Add("Publicar nao concluiu (sem publicado_utc): rode -Acao Publicar antes") }
+  if ($null -ne $Est.desfazer) { [void]$d.Add("rollback ja iniciado neste estado.json: nada emitido nem revogado") }
+  $d.ToArray()
+}
+
+function Test-RegrasAcl($Acl, [string]$Rotulo, [bool]$Pasta = $true) {
+  # ACL da pasta/arquivo de estado. Pasta: protegida (sem heranca do
+  # ProgramData), dono Administradores/SYSTEM. Pasta e arquivo: toda regra
+  # Allow so para Administradores ou SYSTEM (o arquivo herda da pasta
+  # protegida). Entrada: { Protegida; Dono (SID); Regras = @({ Sid; Tipo }) },
+  # lida por Get-AclLocal.
+  $d = New-Object System.Collections.ArrayList
+  if ($null -eq $Acl) { [void]$d.Add("${Rotulo}: ACL nao lida"); return $d.ToArray() }
+  if ($Pasta -and -not $Acl.Protegida) { [void]$d.Add("${Rotulo}: ACL herda do pai (nao protegida)") }
+  if ($Pasta -and $script:SidsEstado -cnotcontains "$($Acl.Dono)") { [void]$d.Add("${Rotulo}: dono $($Acl.Dono) nao e Administradores/SYSTEM") }
+  $admin = 0
+  foreach ($r in @($Acl.Regras)) {
+    if ("$($r.Tipo)" -ne "Allow") { continue }
+    if ($script:SidsEstado -cnotcontains "$($r.Sid)") { [void]$d.Add("${Rotulo}: acesso concedido a $($r.Sid)") }
+    elseif ("$($r.Sid)" -ceq $script:SidsEstado[0]) { $admin++ }
+  }
+  if ($admin -eq 0) { [void]$d.Add("${Rotulo}: sem regra para Administradores") }
+  $d.ToArray()
+}
+
 function Get-PlanoDesfazer($Est, $Ca) {
   # Rollback SO do que este script mudou. Por valor registrado:
-  #   atual = gravado  -> restaurar o original;
-  #   atual = original -> nada (ja original, ou a rodada caiu antes da escrita);
-  #   outro            -> alheio: preservar e acusar.
+  #   atual = original                          -> nada;
+  #   atual = gravado E situacao de escrita nossa -> restaurar o original;
+  #   outro (inclusive gravado com situacao original/restaurado) -> alheio.
+  # Autoria nao e inferida por igualdade (parecer 16176 item 5).
   $r = New-Object System.Collections.ArrayList
   foreach ($v in @($Est.valores)) {
     $acao = "alheio"
@@ -505,7 +627,7 @@ function Get-PlanoDesfazer($Est, $Ca) {
     else {
       $at = Get-ValorAtual $Ca "$($v.nome)"
       if (Test-ListaIgual $at @($v.original)) { $acao = "ja-original" }
-      elseif (Test-ListaIgual $at @($v.gravado)) { $acao = "restaurar" }
+      elseif ((Test-ListaIgual $at @($v.gravado)) -and @("intencao", "gravado", "restaurando") -ccontains "$($v.situacao)") { $acao = "restaurar" }
     }
     [void]$r.Add((New-Object PSObject -Property @{ nome = "$($v.nome)"; tipo = "$($v.tipo)"; acao = $acao; original = @($v.original) }))
   }
@@ -514,8 +636,8 @@ function Get-PlanoDesfazer($Est, $Ca) {
 
 function Get-AcaoArquivo([string]$ShaAtual, [string]$ShaNovo, $Reg) {
   # Publicacao de .crl/.crt na pasta do vdir. Nunca sobrescreve arquivo
-  # alheio: ausente -> criar (com dono); igual -> nada; nosso e intacto ->
-  # atualizar; qualquer outro -> recusar.
+  # alheio: ausente -> criar (exclusivo, dono registrado SO depois); igual ->
+  # nada; nosso e intacto -> atualizar; qualquer outro -> recusar.
   if ($ShaAtual -eq $ShaNovo -and $ShaAtual) { return "igual" }
   if (-not $ShaAtual) {
     if ($null -ne $Reg -and -not $Reg.criado) { return "recusar" }
@@ -523,13 +645,6 @@ function Get-AcaoArquivo([string]$ShaAtual, [string]$ShaNovo, $Reg) {
   }
   if ($null -ne $Reg -and $Reg.criado -and $ShaAtual -eq "$($Reg.sha256_gravado)") { return "atualizar" }
   "recusar"
-}
-
-function Get-AcaoDesfazerArquivo([string]$ShaAtual, $Reg) {
-  if (-not $Reg.criado) { return "alheio-mantido" }
-  if (-not $ShaAtual) { return "ja-ausente" }
-  if ($ShaAtual -eq "$($Reg.sha256_gravado)") { return "apagar" }
-  "mudou-mantido"
 }
 
 function Get-AcaoRevogar($Linha) {
@@ -693,11 +808,63 @@ function Get-Vdir {
 }
 
 function Get-Url([string]$Url) {
-  # Baixa como cliente: sem proxy e sem cache local.
-  $wc = New-Object System.Net.WebClient
-  $wc.Proxy = $null
-  $wc.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
-  try { , $wc.DownloadData($Url) } finally { $wc.Dispose() }
+  # UM GET como cliente: sem proxy, sem cache local e SEM seguir redirect
+  # (REPROVA 16178 item 3). Devolve o status lido da resposta, a URL que
+  # respondeu e o corpo; quem chama exige 200 direto. Erro de transporte sem
+  # resposta HTTP sobe como excecao.
+  $req = [System.Net.WebRequest]::Create($Url)
+  if ($req -isnot [System.Net.HttpWebRequest]) { throw "URL nao e http: $Url" }
+  $req.AllowAutoRedirect = $false
+  $req.Proxy = $null
+  $req.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
+  $req.Timeout = 15000
+  $resp = $null
+  try { $resp = $req.GetResponse() } catch {
+    $e = $_.Exception
+    while ($null -ne $e -and $e -isnot [System.Net.WebException]) { $e = $e.InnerException }
+    if ($null -eq $e -or $null -eq $e.Response) { throw }
+    $resp = $e.Response
+  }
+  try {
+    $ms = New-Object System.IO.MemoryStream
+    $s = $resp.GetResponseStream(); $s.CopyTo($ms); $s.Dispose()
+    New-Object PSObject -Property @{ Status = [int]$resp.StatusCode; Url = $resp.ResponseUri.AbsoluteUri; Bytes = $ms.ToArray() }
+  } finally { $resp.Close() }
+}
+
+function Get-AclLocal([string]$Caminho) {
+  # ACL de arquivo/pasta local como { Protegida; Dono; Regras } (SIDs).
+  $a = Get-Acl -LiteralPath $Caminho
+  $sid = [System.Security.Principal.SecurityIdentifier]
+  $regras = @(foreach ($r in $a.GetAccessRules($true, $true, $sid)) { New-Object PSObject -Property @{ Sid = $r.IdentityReference.Value; Tipo = "$($r.AccessControlType)" } })
+  New-Object PSObject -Property @{ Protegida = $a.AreAccessRulesProtected; Dono = $a.GetOwner($sid).Value; Regras = $regras }
+}
+
+function New-PastaProtegida([string]$Caminho) {
+  # Cria a pasta de estado JA com a ACL final (sem heranca; dono e acesso so
+  # Administradores e SYSTEM), num passo so. ACL de pasta LOCAL do
+  # ProgramData; nada de AD.
+  $sec = New-Object System.Security.AccessControl.DirectorySecurity
+  $sec.SetAccessRuleProtection($true, $false)
+  foreach ($s in $script:SidsEstado) {
+    $id = New-Object System.Security.Principal.SecurityIdentifier($s)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")))
+  }
+  $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($script:SidsEstado[0])))
+  [void][System.IO.Directory]::CreateDirectory($Caminho, $sec)
+}
+
+function Test-PastaSemDesvio([string]$Caminho) {
+  # A pasta tem de existir, ser pasta, e nem ela nem um ancestral pode ser
+  # reparse point (junction/symlink): a escrita iria para outro lugar.
+  if (-not (Test-Path -LiteralPath $Caminho -PathType Container)) { return "pasta $Caminho ausente" }
+  $p = $Caminho
+  while (-not [string]::IsNullOrEmpty($p)) {
+    $i = Get-Item -Force -LiteralPath $p
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$p e reparse point (junction/symlink): escrita desviada" }
+    $p = Split-Path -Parent $p
+  }
+  ""
 }
 
 function Restart-CertSvc { Restart-Service -Name CertSvc -Force }
@@ -740,8 +907,13 @@ function Get-FatosDoLab([string]$CaShaEsperado) {
   $x = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, $caDer)
   $cn = ""
   if ($x.Subject -match "(?:^|,\s*)CN=([^,]+)") { $cn = $Matches[1].Trim() }
-  $pastaArqs = $false
-  if (Test-Path -LiteralPath $script:Pasta) { $pastaArqs = @(Get-ChildItem -Force -LiteralPath $script:Pasta).Count -gt 0 }
+  $pastaArqs = $false; $pastaExiste = $false; $aclPasta = $null; $aclEstado = $null
+  if (Test-Path -LiteralPath $script:Pasta) {
+    $pastaExiste = $true
+    $pastaArqs = @(Get-ChildItem -Force -LiteralPath $script:Pasta).Count -gt 0
+    $aclPasta = Get-AclLocal $script:Pasta
+    if (Test-Path -LiteralPath $script:ArqEstado) { $aclEstado = Get-AclLocal $script:ArqEstado }
+  }
   New-Object PSObject -Property @{
     Computador = $pc.Nome; Dominio = $pc.Dominio; ParteDoDominio = $pc.ParteDoDominio
     CaNome = $ca.Nome; CaAtiva = $ca.Ativa; CaTipo = $ca.Tipo; CaServidor = $ca.Servidor; CaConfig = $ca.Config
@@ -749,6 +921,7 @@ function Get-FatosDoLab([string]$CaShaEsperado) {
     CaSha256 = (Get-Sha256Hex $caDer); CaShaEsperado = $CaShaEsperado
     PastasAntigasPresentes = @($script:PastasAntigas | Where-Object { Test-Path -LiteralPath $_ })
     Estado = (Read-Estado); PastaEstadoComArquivos = $pastaArqs; Ca = $ca; CaDer = $caDer
+    PastaExiste = $pastaExiste; AclPasta = $aclPasta; AclEstado = $aclEstado
   }
 }
 
@@ -781,45 +954,85 @@ function Restart-Ca($Est) {
   $true
 }
 
+function Test-DestinosAgora {
+  # Rele, IMEDIATAMENTE antes de uma escrita de arquivo ou de um certutil
+  # -crl, a configuracao de publicacao da CA, o vdir e o caminho fisico
+  # (REPROVA 16178 item 6). Devolve divergencias.
+  $d = New-Object System.Collections.ArrayList
+  $ca = Get-CaInfo
+  foreach ($x in @(Test-Publicacao @($ca.Cdp) $script:EntradaCdp)) { [void]$d.Add("CRLPublicationURLs: $x") }
+  foreach ($x in @(Test-Publicacao @($ca.Aia) $script:EntradaAia)) { [void]$d.Add("CACertPublicationURLs: $x") }
+  $vd = Get-Vdir
+  $m = Test-VdirCanonico $vd.Rc @($vd.Saida) $script:CertEnroll; if ($m) { [void]$d.Add($m) }
+  $m = Test-PastaSemDesvio $script:CertEnroll; if ($m) { [void]$d.Add($m) }
+  $d.ToArray()
+}
+
+function Assert-DestinosAgora([string]$Item, [string]$Antes) {
+  $div = @(Test-DestinosAgora)
+  foreach ($x in $div) { Write-Linha FAIL $Item ("revalidacao antes de " + $Antes + ": " + $x + " (nada escrito)") }
+  $div.Count -eq 0
+}
+
 function Publish-Crl($Est, $Ca) {
+  # certutil -crl escreve em todo destino configurado: so depois de reler
+  # que todos sao a pasta canonica.
+  if (-not (Assert-DestinosAgora "CRL-PUBLICADA" "certutil -crl")) { return $false }
   $r = Invoke-Nativo "certutil" @("-crl")
-  if ($r.Rc -ne 0) { Write-Linha FAIL "CRL-PUBLICADA" "certutil -crl rc=$($r.Rc)"; return }
-  Write-Linha PASS "CRL-PUBLICADA" "certutil -crl rc=0"
+  if ($r.Rc -ne 0) { Write-Linha FAIL "CRL-PUBLICADA" "certutil -crl rc=$($r.Rc)"; return $false }
+  Write-Linha PASS "CRL-PUBLICADA" "certutil -crl rc=0 (destinos relidos: so a pasta canonica)"
+  $true
 }
 
 function Publish-Arquivo($Est, [string]$Chave, [string]$Nome, [byte[]]$Bytes) {
   # Copia para a pasta que o vdir JA serve, com a regra de Get-AcaoArquivo.
-  # Dono registrado no estado ANTES da escrita.
+  # Vdir e destinos relidos antes; nome ilegivel (link pendurado, pasta) e
+  # FAIL sem escrita; criacao EXCLUSIVA (CreateNew: falha se o nome ja
+  # existe); dono registrado so DEPOIS de gravar e reler (parecer 16176 item 3).
+  if (-not (Assert-DestinosAgora "ARQ-$Chave" "gravar $Nome")) { return }
   $caminho = Join-Path $script:CertEnroll $Nome
   $novo = Get-Sha256Hex $Bytes
   $reg = $null
   foreach ($a in @($Est.arquivos)) { if ($a -and "$($a.chave)" -eq $Chave) { $reg = $a } }
   if ($null -ne $reg -and "$($reg.caminho)" -ne $caminho) { Write-Linha FAIL "ARQ-$Chave" "estado registra '$Chave' em outro caminho ($($reg.caminho)): nada escrito"; return }
-  $atual = Get-ShaArquivo $caminho
+  try { $atual = Get-ShaArquivo $caminho } catch { Write-Linha FAIL "ARQ-$Chave" "$caminho ilegivel ($($_.Exception.Message)): nada escrito"; return }
   $acao = Get-AcaoArquivo $atual $novo $reg
   switch ($acao) {
     "igual" { Write-Linha PASS "ARQ-$Chave" "$caminho ja igual (sha256 $novo): nada escrito" }
     "recusar" { Write-Linha FAIL "ARQ-$Chave" "$caminho existe com outro conteudo (sha256 $atual) e nao e deste script: nada sobrescrito" }
     default {
-      if ($null -eq $reg) {
+      $alvo = $caminho
+      if ($acao -eq "atualizar") { $alvo = $caminho + ".f9g-novo" }
+      $fs = [IO.File]::Open($alvo, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+      if ((Get-ShaArquivo $alvo) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "$alvo relido difere do gravado"; return }
+      if ($acao -eq "atualizar") {
+        # O nosso tem de continuar intacto ate a troca.
+        if ((Get-ShaArquivo $caminho) -ne "$($reg.sha256_gravado)") { Write-Linha FAIL "ARQ-$Chave" "$caminho mudou durante a atualizacao: $alvo deixado para conferencia"; return }
+        Move-Item -Force -LiteralPath $alvo -Destination $caminho
+        if ((Get-ShaArquivo $caminho) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "$caminho relido difere do gravado"; return }
+        $reg.sha256_gravado = $novo
+      } else {
         $reg = New-Object PSObject -Property @{ chave = $Chave; caminho = $caminho; criado = $true; sha256_gravado = $novo }
         Set-Campo $Est "arquivos" (@(@($Est.arquivos) | Where-Object { $_ }) + $reg)
-      } else { $reg.sha256_gravado = $novo }
+      }
       Save-Estado $Est
-      [IO.File]::WriteAllBytes($caminho, $Bytes)
-      if ((Get-ShaArquivo $caminho) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "$caminho relido difere do gravado"; return }
       Write-Linha PASS "ARQ-$Chave" "$caminho $acao (sha256 $novo)"
     }
   }
 }
 
-function Test-Http([string]$Item, [string]$Url, [byte[]]$Esperado) {
-  try {
-    $b = Get-Url $Url
-    if ((Get-Sha256Hex $b) -eq (Get-Sha256Hex $Esperado)) { Write-Linha PASS $Item "$Url : HTTP 200, $($b.Length) bytes, igual ao da CA"; return , $b }
-    Write-Linha FAIL $Item "$Url : $($b.Length) bytes diferentes do da CA"
-  } catch { Write-Linha FAIL $Item "$Url : $($_.Exception.Message)" }
-  $null
+function Test-Http([string]$Item, [string]$Url, [string]$NomeEsperado, [byte[]]$Esperado) {
+  # A URL e conferida ANTES do acesso (http, dc01.delinea.lab:80,
+  # /CertEnroll/<nome>); um GET, sem redirect; PASS so com status 200 LIDO
+  # da resposta, da propria URL, e corpo igual ao esperado.
+  $m = Test-UrlEmpresa $Url $NomeEsperado
+  if ($m) { Write-Linha FAIL $Item "$Url : recusada antes do acesso ($m)"; return $null }
+  try { $r = Get-Url $Url } catch { Write-Linha FAIL $Item "$Url : $($_.Exception.Message)"; return $null }
+  if ($r.Status -ne 200) { Write-Linha FAIL $Item "$Url : HTTP $($r.Status), esperado 200 direto (redirect nao e seguido)"; return $null }
+  if ((Get-Sha256Hex $r.Bytes) -ne (Get-Sha256Hex $Esperado)) { Write-Linha FAIL $Item "$Url : HTTP 200 com $($r.Bytes.Length) bytes diferentes do da CA"; return $null }
+  Write-Linha PASS $Item "$Url : HTTP 200 direto (sem redirect), $($r.Bytes.Length) bytes, igual ao da CA"
+  , $r.Bytes
 }
 
 function Test-CrlSerial([string]$Item, [byte[]]$CrlDer, [byte[]]$CaDer, [string]$Serial, [string]$Esperado) {
@@ -833,17 +1046,38 @@ function Test-CrlSerial([string]$Item, [byte[]]$CrlDer, [byte[]]$CaDer, [string]
 # Acoes
 # ---------------------------------------------------------------------------
 
+function Format-EntradaSanitizada([string]$Entrada) {
+  # Para a saida do Estado: flags e TIPO de destino, sem caminho/DN/host
+  # (parecer 16176: registrar so campos sanitizados).
+  try { $p = Split-Entrada $Entrada } catch { return "ilegivel" }
+  $t = "outro"
+  if ($Entrada -ceq $script:EntradaCdp -or $Entrada -ceq $script:EntradaAia) { $t = "http-deste-script" }
+  elseif ($p.Local -match "^\s*https?://") { $t = "http-alheio" }
+  elseif ($p.Local -match "^\s*ldap:") { $t = "ldap" }
+  elseif ($p.Local.StartsWith("\\")) { $t = "unc" }
+  elseif ((Test-DestinoCanonico $p.Local) -eq "") { $t = "local-canonico" }
+  elseif ($p.Local -match "^[A-Za-z]:\\") { $t = "local-outra-pasta" }
+  $w = $(if (($p.Flags -band $script:BitsEscrita) -ne 0) { "escreve" } else { "so-ponteiro" })
+  "$($p.Flags):$t($w)"
+}
+
 function Invoke-Estado([string]$CaShaEsperado) {
+  # So le. Saida sanitizada: nada de caminho, DN ou estado.json inteiro.
   $f = Get-FatosDoLab $CaShaEsperado
-  Say ("# CA ativa=" + $f.Ca.Ativa + " config=" + $f.CaConfig + " CAType=" + $f.CaTipo + " CACertHash=" + $f.CaCertificados + " CRLDeltaPeriodUnits=" + $f.Ca.Delta + " sha256=" + $f.CaSha256)
-  Say ("# CRLPublicationURLs: " + (@($f.Ca.Cdp) -join " | "))
-  Say ("# CACertPublicationURLs: " + (@($f.Ca.Aia) -join " | "))
+  Say ("# CA CAType=" + $f.CaTipo + " CACertHash=" + $f.CaCertificados + " CRLDeltaPeriodUnits=" + $f.Ca.Delta + " sha256=" + $f.CaSha256)
+  Say ("# CRLPublicationURLs: " + (@(@($f.Ca.Cdp) | ForEach-Object { Format-EntradaSanitizada $_ }) -join " "))
+  Say ("# CACertPublicationURLs: " + (@(@($f.Ca.Aia) | ForEach-Object { Format-EntradaSanitizada $_ }) -join " "))
   $vd = Get-Vdir
-  Say ("# vdir $($script:VdirId): rc=$($vd.Rc) " + (@($vd.Saida) -join " "))
+  $mv = Test-VdirCanonico $vd.Rc @($vd.Saida) $script:CertEnroll
+  Say ("# vdir $($script:VdirId): " + $(if ($mv) { "NAO canonico" } else { "canonico" }))
   foreach ($x in @(Test-FatosDoLab $f)) { Say ("# trava (informativo): " + $x) }
   foreach ($x in @(Test-PreConfig $f.Ca $f.Estado @($vd.Saida) $vd.Rc)) { Say ("# pre-config (informativo): " + $x) }
-  if ($null -eq $f.Estado) { Say "# estado.json ausente: este script nunca mudou esta CA" }
-  else { Say "# estado.json:"; Say ($f.Estado | ConvertTo-Json -Depth 8) }
+  $e = $f.Estado
+  if ($null -eq $e) { Say "# estado.json ausente: este script nunca mudou esta CA"; return }
+  Say ("# estado.json versao=" + $e.versao + " criado_utc=" + $e.criado_utc + " restartPendente=" + $e.restartPendente + " publicado_utc=" + $e.publicado_utc)
+  foreach ($v in @($e.valores)) { Say ("#   " + $v.nome + " situacao=" + $v.situacao + " original=" + @($v.original).Count + " item(ns) gravado=" + @($v.gravado).Count + " item(ns)") }
+  if ($null -ne $e.leaf) { Say ("#   leaf situacao=" + $e.leaf.situacao + " serial=" + $e.leaf.serial) }
+  if ($null -ne $e.desfazer) { Say ("#   desfazer pendente=" + $e.desfazer.pendente + " desfeito_utc=" + $e.desfazer.desfeito_utc) }
 }
 
 function Invoke-Publicar([string]$CaShaEsperado) {
@@ -851,22 +1085,30 @@ function Invoke-Publicar([string]$CaShaEsperado) {
   $ca = $f.Ca; $caDer = $f.CaDer; $est = $f.Estado
   $vd = Get-Vdir
   $div = @(Test-PreConfig $ca $est @($vd.Saida) $vd.Rc)
+  $m = Test-PastaSemDesvio $script:CertEnroll; if ($m) { $div += $m }
   if ($div.Count -gt 0) {
     foreach ($x in $div) { Say ("RECUSADO   PRE-CONFIG     " + $x) }
     throw (Get-Recusa "validacao antes de configurar: $($div.Count) divergencia(s); NADA foi escrito")
   }
-  Write-Linha PASS "PRE-CONFIG" "listas validas, delta legivel ($($ca.Delta)), nomes sem '+', vdir $($script:VdirId) -> $($script:CertEnroll)"
+  Write-Linha PASS "PRE-CONFIG" "listas validas (escrita so na pasta canonica), delta legivel ($($ca.Delta)), nomes sem '+', vdir $($script:VdirId) -> $($script:CertEnroll)"
   $alvos = @(Get-ValoresAlvo $ca)
   if ($null -eq $est) {
-    if (-not (Test-Path -LiteralPath $script:Pasta)) { New-Item -ItemType Directory -Path $script:Pasta | Out-Null }
+    if (-not (Test-Path -LiteralPath $script:Pasta)) { New-PastaProtegida $script:Pasta }
+    $dacl = @(Test-RegrasAcl (Get-AclLocal $script:Pasta) "pasta de estado")
+    if ($dacl.Count -gt 0) { foreach ($x in $dacl) { Say ("RECUSADO   ESTADO-ACL     " + $x) }; throw (Get-Recusa "pasta de estado sem ACL so de Administradores/SYSTEM; nada configurado") }
     $vals = @(foreach ($a in $alvos) { New-Object PSObject -Property @{ nome = $a.nome; tipo = $a.tipo; original = [string[]]@($a.atual); gravado = [string[]]@($a.alvo); situacao = "original" } })
     $est = New-Object PSObject -Property @{
       versao = $script:Versao; host = $f.Computador; criado_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-      ca = $f.CaConfig; ca_sha256 = $f.CaSha256; valores = $vals; restartPendente = $false; arquivos = @(); leaf = $null
+      ca = $f.CaConfig; ca_sha256 = $f.CaSha256; valores = $vals; restartPendente = $false; arquivos = @(); leaf = $null; publicado_utc = $null
     }
     Save-Estado $est
-    Write-Linha PASS "BACKUP" "valores originais em $($script:ArqEstado) (listas planas, relidas e conferidas)"
-  } else { Write-Linha PASS "BACKUP" "estado.json de $($est.criado_utc) mantido (rerun)" }
+    $dacl = @(Test-RegrasAcl (Get-AclLocal $script:ArqEstado) "estado.json" $false)
+    if ($dacl.Count -gt 0) { foreach ($x in $dacl) { Write-Linha FAIL "ESTADO-ACL" $x }; return }
+    Write-Linha PASS "BACKUP" "valores originais em $($script:ArqEstado) (listas planas, relidas; ACL so Administradores/SYSTEM)"
+  } else {
+    if (-not [string]::IsNullOrEmpty("$($est.publicado_utc)")) { $est.publicado_utc = $null; Save-Estado $est }
+    Write-Linha PASS "BACKUP" "estado.json de $($est.criado_utc) mantido (rerun)"
+  }
 
   foreach ($a in $alvos) {
     $v = @($est.valores | Where-Object { $_.nome -eq $a.nome })[0]
@@ -877,15 +1119,14 @@ function Invoke-Publicar([string]$CaShaEsperado) {
     $lido = Get-ValorAtual (Get-CaInfo) $a.nome
     if ($r.Rc -eq 0 -and (Test-ListaIgual $lido @($v.gravado))) {
       $v.situacao = "gravado"; Save-Estado $est
-      Write-Linha PASS "REG-$($a.nome)" ("gravado e relido: " + (@($lido) -join " | "))
-    } else { Write-Linha FAIL "REG-$($a.nome)" ("certutil -setreg rc=$($r.Rc); relido: " + (@($lido) -join " | ")); return }
+      Write-Linha PASS "REG-$($a.nome)" ("gravado e relido: " + @($lido).Count + " item(ns)")
+    } else { Write-Linha FAIL "REG-$($a.nome)" ("certutil -setreg rc=$($r.Rc); relido difere do gravado"); return }
   }
   if ($est.restartPendente) {
     if (-not (Restart-Ca $est)) { return }
     $est.restartPendente = $false; Save-Estado $est
   } else { Write-Linha PASS "CERTSVC" "configuracao sem mudanca e sem restart pendente: CertSvc NAO reiniciado" }
-  Publish-Crl $est $ca
-  if ($script:Falhas -gt 0) { return }
+  if (-not (Publish-Crl $est $ca)) { return }
 
   $nomes = Get-NomesPublicados $ca
   try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" $_.Exception.Message; return }
@@ -894,20 +1135,41 @@ function Invoke-Publicar([string]$CaShaEsperado) {
   Publish-Arquivo $est "crl" $nomes.Crl $crl
   Publish-Arquivo $est "crt" $nomes.Crt $caDer
   if ($script:Falhas -gt 0) { return }
-  [void](Test-Http "HTTP-CRL" (Get-UrlPublicada $nomes.Crl) $crl)
-  [void](Test-Http "HTTP-CRT" (Get-UrlPublicada $nomes.Crt) $caDer)
+  [void](Test-Http "HTTP-CRL" (Get-UrlPublicada $nomes.Crl) $nomes.Crl $crl)
+  [void](Test-Http "HTTP-CRT" (Get-UrlPublicada $nomes.Crt) $nomes.Crt $caDer)
+  if ($script:Falhas -gt 0) { return }
+  # Fase confirmada: so agora EmitirTeste/Revogar aceitam este estado.
+  Set-Campo $est "publicado_utc" (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"); Save-Estado $est
+  Write-Linha PASS "FASE" "Publicar concluido e registrado (publicado_utc)"
   Write-Linha NAO_MEDIDO "OCSP" "Online Responder NAO CONFIGURADO: fora do escopo do v3 (decisao do H1 sobre Enroll no OCSPResponseSigning)"
 }
 
 function Get-EstadoAplicado($F) {
-  # EmitirTeste/Revogar so depois do Publicar completo.
-  $est = $F.Estado
-  if ($null -eq $est) { throw (Get-Recusa "sem estado.json: rode -Acao Publicar antes") }
-  foreach ($v in @($est.valores)) {
-    if (-not (Test-ListaIgual (Get-ValorAtual $F.Ca "$($v.nome)") @($v.gravado))) { throw (Get-Recusa "$($v.nome) nao esta no valor configurado: rode -Acao Publicar antes") }
+  # EmitirTeste/Revogar so depois do Publicar completo (Test-EstadoAplicado)
+  # e com destinos/vdir relidos agora: preflight repetido antes de mutar.
+  $div = @(Test-EstadoAplicado $F.Estado $F.Ca)
+  foreach ($x in @(Test-DestinosAgora)) { $div += $x }
+  if ($div.Count -gt 0) {
+    foreach ($x in $div) { Say ("RECUSADO   APLICADO       " + $x) }
+    throw (Get-Recusa "estado ou destinos nao conferem: $($div.Count) divergencia(s); nada emitido nem revogado")
   }
-  if ($est.restartPendente) { throw (Get-Recusa "restart do CertSvc pendente: rode -Acao Publicar antes") }
-  $est
+  $F.Estado
+}
+
+function Get-LeafAgora($Reg, $Ca, [byte[]]$CaDer) {
+  # Rele o leaf do arquivo FIXO e a linha do banco da CA e confere o vinculo.
+  # Chamada antes de qualquer acao e de novo imediatamente antes do -revoke.
+  $d = New-Object System.Collections.ArrayList
+  $fixo = Join-Path $script:Pasta "leaf-revogar.cer"
+  $der = $null; $linha = $null
+  if ("$($Reg.arquivo)" -cne $fixo) { [void]$d.Add("arquivo do leaf '$($Reg.arquivo)' nao e o fixo $fixo") }
+  elseif ("$($Reg.cn)" -cne $script:LeafCn) { [void]$d.Add("CN do leaf '$($Reg.cn)' nao e $($script:LeafCn)") }
+  else {
+    $der = (Read-DerArquivo ([IO.File]::ReadAllBytes($fixo)) "CERTIFICATE").Der
+    $linha = Get-LinhaCa $Ca.Config $Reg.requestId
+    foreach ($x in @(Test-LeafVinculado $Reg $der $CaDer $linha)) { [void]$d.Add($x) }
+  }
+  New-Object PSObject -Property @{ Div = $d.ToArray(); Der = $der; Linha = $linha }
 }
 
 function Invoke-EmitirTeste([string]$CaShaEsperado) {
@@ -917,7 +1179,7 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   $nomes = Get-NomesPublicados $ca
   if ($null -ne $est.leaf) { throw (Get-Recusa "leaf de teste ja registrado (serial $($est.leaf.serial)): use -Acao Revogar; nada reemitido") }
   if (@(Get-CaTemplates) -notcontains $script:TemplateLeaf) { throw (Get-Recusa "template $($script:TemplateLeaf) nao esta publicado na CA; o v3 nao publica template") }
-  $cn = "m100-f9g-revogar.delinea.lab"
+  $cn = $script:LeafCn
   $req = Join-Path $script:Pasta "leaf-revogar.req"
   $cer = Join-Path $script:Pasta "leaf-revogar.cer"
   foreach ($x in @($req, $cer)) { if (Test-Path -LiteralPath $x) { throw (Get-Recusa "$x existe sem leaf no estado.json; nada apagado") } }
@@ -936,7 +1198,8 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   Set-Campo $reg "serial" $n.Serial; Set-Campo $reg "requestId" $rid; Set-Campo $reg "sha256" (Get-Sha256Hex $c.Der); Set-Campo $reg "emissor_sha256" (Get-Sha256Hex $caDer)
   $div = @(Test-LeafVinculado $reg $c.Der $caDer (Get-LinhaCa $ca.Config $rid))
   if ($div.Count -gt 0) { Save-Estado $est; foreach ($x in $div) { Write-Linha FAIL "LEAF" $x }; return }
-  $reg.situacao = "emitido"; Save-Estado $est
+  # Vinculado (nosso, provado) mas ainda NAO conferido: "emitido" so no fim.
+  $reg.situacao = "vinculado"; Save-Estado $est
   Write-Linha PASS "LEAF" "CN=$cn serial=$($n.Serial) RequestId=$rid formato=$($c.Formato), chave publica = a do pedido efemero"
   $u = Get-LeafUrls $c.Der
   Say ("# leaf CDP=[" + (@($u.Cdp) -join ", ") + "] caIssuers=[" + (@($u.CaIssuers) -join ", ") + "] OCSP=[" + (@($u.Ocsp) -join ", ") + "]")
@@ -944,8 +1207,13 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   foreach ($x in $div) { Write-Linha FAIL "LEAF-URLS" $x }
   if ($div.Count -gt 0) { return }
   Write-Linha PASS "LEAF-URLS" "CDP e caIssuers http exatos em $($script:HostPki)/CertEnroll, sem OCSP"
-  [void](Test-Http "HTTP-AIA-LEAF" @($u.CaIssuers | Where-Object { $_ -like "http://*" })[0] $caDer)
-  try { $crlHttp = Get-Url @($u.Cdp | Where-Object { $_ -like "http://*" })[0]; Test-CrlSerial "CRL-ANTES" $crlHttp $caDer $n.Serial "good" } catch { Write-Linha FAIL "CRL-ANTES" $_.Exception.Message }
+  [void](Test-Http "HTTP-AIA-LEAF" @($u.CaIssuers | Where-Object { $_ -like "http://*" })[0] $nomes.Crt $caDer)
+  # A CRL servida tem de ser a ATUAL da CA (bytes) antes de declarar good.
+  try { $crlCa = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-ANTES" $_.Exception.Message; return }
+  $crlHttp = Test-Http "HTTP-CRL-ANTES" @($u.Cdp | Where-Object { $_ -like "http://*" })[0] $nomes.Crl $crlCa
+  if ($null -ne $crlHttp) { Test-CrlSerial "CRL-ANTES" $crlHttp $caDer $n.Serial "good" }
+  if ($script:Falhas -gt 0) { return }
+  $reg.situacao = "emitido"; Save-Estado $est
   Say "# leaf de teste (publico) para a sonda do lin-app01:"
   Say (ConvertTo-Pem $c.Der "CERTIFICATE")
 }
@@ -955,14 +1223,16 @@ function Invoke-Revogar([string]$CaShaEsperado) {
   $est = Get-EstadoAplicado $f
   $ca = $f.Ca; $caDer = $f.CaDer
   $reg = $est.leaf
-  if ($null -eq $reg -or "$($reg.situacao)" -ne "emitido") { throw (Get-Recusa "sem leaf emitido no estado.json (situacao '$($reg.situacao)'): rode -Acao EmitirTeste; nada revogado") }
-  $c = Read-DerArquivo ([IO.File]::ReadAllBytes("$($reg.arquivo)")) "CERTIFICATE"
-  $linha = Get-LinhaCa $ca.Config $reg.requestId
-  $div = @(Test-LeafVinculado $reg $c.Der $caDer $linha)
-  if ($div.Count -gt 0) { foreach ($x in $div) { Write-Linha FAIL "REVOGA" $x }; return }
+  if ($null -eq $reg -or @("vinculado", "emitido") -cnotcontains "$($reg.situacao)") { throw (Get-Recusa "sem leaf vinculado no estado.json (situacao '$($reg.situacao)'): rode -Acao EmitirTeste; nada revogado") }
+  $l = Get-LeafAgora $reg $ca $caDer
+  if (@($l.Div).Count -gt 0) { foreach ($x in @($l.Div)) { Write-Linha FAIL "REVOGA" $x }; return }
+  $linha = $l.Linha; $der = $l.Der
   switch (Get-AcaoRevogar $linha) {
     "ja-revogado" { Write-Linha PASS "REVOGA" "serial $($reg.serial) ja revogado no banco da CA (Disposition=21): sem novo -revoke" }
     "revogar" {
+      # Releitura IMEDIATAMENTE antes do -revoke (REPROVA 16178 item 6).
+      $l = Get-LeafAgora $reg $ca $caDer
+      if (@($l.Div).Count -gt 0 -or (Get-AcaoRevogar $l.Linha) -ne "revogar") { foreach ($x in @($l.Div)) { Write-Linha FAIL "REVOGA" ("releitura antes do -revoke: " + $x) }; if (@($l.Div).Count -eq 0) { Write-Linha FAIL "REVOGA" "releitura antes do -revoke: Disposition mudou ($($l.Linha.Disposicao))" }; return }
       $r = Invoke-Nativo "certutil" @("-config", $ca.Config, "-revoke", $reg.serial, "1")
       $l2 = Get-LinhaCa $ca.Config $reg.requestId
       if ($r.Rc -ne 0 -or (Get-AcaoRevogar $l2) -ne "ja-revogado") { Write-Linha FAIL "REVOGA" "certutil -revoke $($reg.serial) rc=$($r.Rc); Disposition relida=$($l2.Disposicao)"; return }
@@ -971,14 +1241,13 @@ function Invoke-Revogar([string]$CaShaEsperado) {
     }
     default { Write-Linha FAIL "REVOGA" "banco da CA: RequestId $($reg.requestId) Disposition=$($linha.Disposicao) (nem emitido nem revogado): nada feito"; return }
   }
-  Publish-Crl $est $ca
-  if ($script:Falhas -gt 0) { return }
+  if (-not (Publish-Crl $est $ca)) { return }
   $nomes = Get-NomesPublicados $ca
   try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" $_.Exception.Message; return }
   Publish-Arquivo $est "crl" $nomes.Crl $crl
   if ($script:Falhas -gt 0) { return }
-  $u = Get-LeafUrls $c.Der
-  $b = Test-Http "HTTP-CRL" @($u.Cdp | Where-Object { $_ -like "http://*" })[0] $crl
+  $u = Get-LeafUrls $der
+  $b = Test-Http "HTTP-CRL" @($u.Cdp | Where-Object { $_ -like "http://*" })[0] $nomes.Crl $crl
   if ($null -ne $b) { Test-CrlSerial "CRL-DEPOIS" $b $caDer $reg.serial "revoked" }
   Say "# agora, no lin-app01: sonda-pki.sh com o leaf impresso pelo EmitirTeste, --exigir crl --esperado revoked (APLICAR-F9G.md)"
 }
