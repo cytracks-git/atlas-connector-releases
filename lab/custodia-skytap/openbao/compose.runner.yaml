@@ -1,0 +1,38 @@
+# Runner-Vault 0.3.1 ao lado do cofre da custodia (missao-100 F-6, t_0fd344a7).
+# Arquivo SEPARADO do compose.yaml: o cofre sobe sem estas variaveis, e o Runner
+# so sobe depois do `cofre.sh configurar`, que grava os tokens e o
+# runner-vault.json em CUSTODIA_SEGREDOS (fora do repositorio).
+#
+# O Runner entra na rede do cofre (`<projeto>-rede`, criada pelo compose.yaml)
+# e alcanca o OpenBao pelo NOME DNS (`CUSTODIA_FQDN`), com a CA pinada em
+# `ca_file` e allowlist host:porta. Em outra VM (lin-app01), o mesmo Runner usa
+# o DNS do lab em vez do alias da rede docker.
+name: ${CUSTODIA_PROJETO:-custodia}-runner
+
+services:
+  runner-vault:
+    # Base estatica, sem shell, uid 65532 por padrao. O binario e o SERVIDO
+    # (public/agent/vault/release.json), conferido por sha256 pelo
+    # `cofre.sh binario` antes de montar.
+    image: gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+    user: "${RUNNER_VAULT_UID:-65532}:${RUNNER_VAULT_GID:-65532}"
+    entrypoint: ["/opt/cytracks/runner-vault", "-config", "/etc/cytracks/runner-vault.json"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      CYTRACKS_VAULT_ENROLLMENT_TOKEN: ${CYTRACKS_VAULT_ENROLLMENT_TOKEN:-}
+      CYTRACKS_ALLOW_INSECURE_PLATFORM_URL: ${CYTRACKS_ALLOW_INSECURE_PLATFORM_URL:-}
+    volumes:
+      - ${RUNNER_VAULT_BIN:?binario servido conferido por sha256}:/opt/cytracks/runner-vault:ro,z
+      - ${CUSTODIA_SEGREDOS:?diretorio do host fora do repo}/runner-vault.json:/etc/cytracks/runner-vault.json:ro,z
+      - ${CUSTODIA_SEGREDOS}/tokens:/run/secrets/cofre:ro,z
+      - ${CUSTODIA_TLS:?diretorio com ca.crt}/ca.crt:/etc/cytracks/cofre-ca.crt:ro,z
+      - ${CUSTODIA_SEGREDOS}/runner-estado:/var/lib/cytracks/runner-vault:z
+    networks: [custodia]
+
+networks:
+  custodia:
+    name: ${CUSTODIA_PROJETO:-custodia}-rede
+    external: true

@@ -1,0 +1,60 @@
+# Cofre da custodia no Skytap (missao-100 F-6, card t_0fd344a7).
+# Desenho: docs/roadmap/CUSTODIA-SKYTAP-DESENHO-20261206.md (D-CSK-1).
+#
+# OpenBao NAO -dev: storage em arquivo num VOLUME NOMEADO, listener TLS com
+# certificado da CA do lab, audit device em arquivo no segundo volume nomeado.
+# O Runner-Vault fica em OUTRO arquivo (compose.runner.yaml): este compose so
+# exige as variaveis do cofre, e `up` do cofre nunca arrasta o Runner.
+#
+# Nada de segredo aqui nem no repositorio. `CUSTODIA_SEGREDOS` e um diretorio
+# do HOST, fora do clone, 0700 (ver README.md desta pasta).
+#
+# NUNCA `docker volume prune` nem `docker compose down -v`: o volume nomeado E o
+# cofre. Desfazer o LAB e o `cofre.sh destruir`, que apaga so por nome.
+name: ${CUSTODIA_PROJETO:-custodia}
+
+services:
+  openbao:
+    # 2.6.2 e a versao do LAB 1c (labs/cofre-gravacao-e2e/run.sh). Pinada pelo
+    # digest do indice multi-arch (amd64 e arm64 conferidos com
+    # `docker manifest inspect openbao/openbao:2.6.2`).
+    image: openbao/openbao:2.6.2@sha256:11fd73a2102cda9c55d5d881a8c3210303146a7ec1e8ac76f526e175c6d24641
+    # Sem `-dev`. O entrypoint da imagem acrescenta `-config=/openbao/config`.
+    command: ["server"]
+    restart: unless-stopped
+    cap_add: [IPC_LOCK]
+    environment:
+      BAO_API_ADDR: https://${CUSTODIA_FQDN:?nome DNS do cofre, ex. lin-svr01.delinea.lab}:8200
+      # Clientes `bao` dentro do conteiner falam pelo NOME, verificando TLS.
+      # O certificado tem SAN de nome; 127.0.0.1 nao valida, e desligar a
+      # verificacao seria o atalho que esta receita existe para nao dar.
+      BAO_ADDR: https://${CUSTODIA_FQDN}:8200
+      BAO_CACERT: /openbao/tls/ca.crt
+    volumes:
+      # A imagem declara VOLUME /openbao/file e /openbao/logs. Montar os dois
+      # POR NOME evita o volume anonimo que vaza a cada `run` (medido em
+      # labs/atlas-vault-pki/up.sh). O volume novo herda o dono `openbao` do
+      # diretorio da imagem, entao o processo nao precisa de root.
+      - dados:/openbao/file
+      - auditoria:/openbao/logs
+      # `z` (minusculo, compartilhado): o SELinux Enforcing do lin-svr01 rotula
+      # o bind para conteineres. Efeito no lin-svr01 NAO MEDIDO (ensaio no Mac).
+      - ./bao.hcl:/openbao/config/bao.hcl:ro,z
+      - ${CUSTODIA_TLS:?diretorio com bao.crt, bao.key e ca.crt}:/openbao/tls:ro,z
+    ports:
+      # Publicado no host porque o alvo (lin-app01) e outra VM. Restringir a
+      # origem e papel do firewall do lab (parecer CISO, desenho §4 item 2).
+      - ${CUSTODIA_PORTA:-8200}:8200
+    networks:
+      custodia:
+        aliases: ["${CUSTODIA_FQDN}"]
+
+volumes:
+  dados:
+    name: ${CUSTODIA_PROJETO:-custodia}-openbao-dados
+  auditoria:
+    name: ${CUSTODIA_PROJETO:-custodia}-openbao-auditoria
+
+networks:
+  custodia:
+    name: ${CUSTODIA_PROJETO:-custodia}-rede

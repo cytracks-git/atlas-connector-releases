@@ -1,0 +1,61 @@
+# HSM de LAB da custodia no Skytap (missao-100 F-8, card t_5a272f72).
+# Desenho: docs/roadmap/CUSTODIA-SKYTAP-DESENHO-20261206.md (D-CSK-1: Runner-HSM
+# na mesma VM do HSM, como seria um HSM de rede com a lib cliente no host).
+#
+# - `hsm`: SoftHSMv2 atras de `p11-kit server`. O token mora no VOLUME NOMEADO
+#   <proj>-hsm-tokens; o socket PKCS#11 no volume <proj>-hsm-socket. Nenhuma
+#   porta publicada: o contrato do perfil p11-kit e "so socket UNIX"
+#   (D-4a0b-2-1), entao o firewalld do lin-svr01 nao abre nada para o HSM.
+# - `runner-hsm`: binario 0.1.12-hsm conferido por sha256 contra
+#   public/agent/hsm/release.json (hsm.sh binario), perfil p11-kit, mesmo uid
+#   do HSM para abrir o socket. So o socket e montado; o tokendir nao.
+#
+# Nenhum segredo aqui nem no repositorio. `CUSTODIA_SEGREDOS` e diretorio do
+# HOST, fora do clone, 0700 (ver hsm.sh). `:z` nos binds para SELinux
+# Enforcing do lin-svr01 (rotulo compartilhado: o socket e de dois conteineres).
+#
+# NUNCA `docker compose down -v` nem `docker volume prune`: o volume de tokens
+# E o HSM. Desfazer o LAB e `hsm.sh destruir --sim-apagar-o-hsm`.
+name: ${HSM_PROJETO:-custodia-hsm}
+
+services:
+  hsm:
+    image: ${HSM_IMAGEM:-custodia-hsm:f8}
+    build: { context: ., target: hsm }
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    volumes:
+      - tokens:/var/lib/softhsm/tokens
+      - socket:/run/p11
+    network_mode: none
+
+  runner-hsm:
+    profiles: ["runner"]
+    image: ${HSM_IMAGEM_CLIENTE:-custodia-hsm-cliente:f8}
+    build: { context: ., target: cliente }
+    entrypoint: ["/opt/cytracks/runner-hsm", "-config", "/etc/cytracks/runner-hsm.json"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      CYTRACKS_HSM_ENROLLMENT_TOKEN: ${CYTRACKS_HSM_ENROLLMENT_TOKEN:-}
+      CYTRACKS_ALLOW_INSECURE_PLATFORM_URL: ${CYTRACKS_ALLOW_INSECURE_PLATFORM_URL:-}
+    volumes:
+      - ${RUNNER_HSM_BIN:-/nonexistent/runner-hsm}:/opt/cytracks/runner-hsm:ro,z
+      - ${CUSTODIA_SEGREDOS:-/nonexistent}/runner-hsm/runner-hsm.json:/etc/cytracks/runner-hsm.json:ro,z
+      - ${CUSTODIA_SEGREDOS:-/nonexistent}/runner-hsm/pin:/run/secrets/hsm/pin:ro,z
+      - socket:/run/p11
+      - estado:/var/lib/cytracks/runner-hsm
+    depends_on: [hsm]
+
+volumes:
+  tokens:
+    name: ${HSM_PROJETO:-custodia-hsm}-tokens
+  socket:
+    name: ${HSM_PROJETO:-custodia-hsm}-socket
+  estado:
+    name: ${HSM_PROJETO:-custodia-hsm}-runner-estado
