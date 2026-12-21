@@ -1,3 +1,4 @@
+5813d0c5148dd917439b22c2b594cd415c29f03bf164359a600ac6d7bd0edcff  custodia-skytap/bin/cytracks-hsm-runner-linux-amd64
 b40652e92e724d9d2fd764775084660a94edec307cfab746aee6620e39b61036  custodia-skytap/hsm/Dockerfile
 2f7dd7853028fcaa416b9b468ca35918f8a054ce0e7bf719312f7e96c99e3fae  custodia-skytap/hsm/compose.yaml
 33382b08eed6d397b643556bebd3467c71ae39b823ff897ca81ca33079b18a13  custodia-skytap/hsm/hsm.sh
@@ -9,8 +10,3 @@ eebd309f3a0d7d41512c05b901d74b6db9a4e8dd6e81f40d7312b02662085f1f  custodia-skyta
 108debe525b9b3bb6e0ef5b26e86029eec45ad71f674cf6bc8c771bd8a5a4ec0  custodia-skytap/openbao/compose.yaml
 68ef2624acbb9545e998fc6a4646f0d94c78642761530c6ccc71696a963b1535  custodia-skytap/openbao/prova.sh
 333db1a500994d48d8380f05632bf2b1e19650425d2cb9a974b1747194d754b7  custodia-skytap/tls/tls-lab.sh
-52da80e87ad46428d780d28a67cfe800c8fb081ca4cf07f490710c5afcc4631f  pki-adcs/APLICAR-F9G.md
-b7935996e46d12e2bc4a45200703af5b1e543fa18e6312ed5549a08e2d6bb99c  pki-adcs/adcs-empresa-desfazer-v3.ps1
-8856bd01a9a830334e697b97e458bddb5d0a3f953f6d72951a334791b0db71bf  pki-adcs/adcs-empresa-v3.ps1
-930fd5be8c3d4459b0c3200081ad28a6c84c4ff5b89651f12eca04916f74ad38  pki-adcs/sonda-pki.sh
-c742705494c143472e1f92d4bd490f73897f9417a4c7bf7d95ed67dbb79f2841  pki-adcs/sondar-adcs-v1.ps1
