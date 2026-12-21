@@ -4,4 +4,4 @@ Somente receitas de laboratorio descartavel, sem segredo. Origem: repositorio pr
 
 Baixar numa VM (saida apenas): curl -fsSLO https://raw.githubusercontent.com/cytracks-git/atlas-connector-releases/lab/missao-100/lab/custodia-skytap/openbao/cofre.sh e conferir com SHA256SUMS.
 
-F-9b (t_2237a278): `pki-adcs/` = ADCS do lab como CA de empresa. Origem: cytracks-atlas, rama exe/missao-100-f9b-adcs-t_2237a278 (commit a55301ddc); `sonda-pki.sh` e `sondar-adcs-v1.ps1` vem do F-9 (exe/missao-100-f9-cas-t_d24195d1, fb7e00ac7), sem mudanca. Roteiro: `pki-adcs/APLICAR-F9B.md`. No Windows: `Get-FileHash -Algorithm SHA256` e conferir aqui.
+F-9g (t_b1cfc2d9): `pki-adcs/` = ADCS do lab em escopo minimo (v3): CDP/AIA por HTTP e CRL delta desligada; sem AD, template, OCSP, `-DeleteKey` ou filtro do IIS. Origem: cytracks-atlas, rama exe/missao-100-f9g-adcs-t_b1cfc2d9 (commit 64f064a43). Os scripts v2 (F-9d) levaram NO-GO do CISO (F-9e) e sairam daqui. `sonda-pki.sh` e `sondar-adcs-v1.ps1` vem do F-9, sem mudanca. Roteiro: `pki-adcs/APLICAR-F9G.md`. NAO rodar antes da revisao independente e do re-gate CISO. No Windows: `Get-FileHash -Algorithm SHA256` e conferir aqui.
