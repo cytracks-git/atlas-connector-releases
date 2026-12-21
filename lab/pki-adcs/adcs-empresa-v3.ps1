@@ -39,19 +39,34 @@
 # imediatamente antes de cada escrita, -crl e -revoke. Journal do desfazer
 # antes da 1a restauracao, fechado so depois de restart e -crl.
 #
+# Rodada 3 (REPROVA 16189 do revisor, BLOQUEIA 16184 do CISO no par
+# cfbf3d78/9fcf3719): dono Administradores/SYSTEM exigido tambem no
+# estado.json, conferido a CADA gravacao (Save-Estado); nenhuma entrada da
+# pasta canonica pode ser reparse point e cada nome FINAL expandido (CRL base,
+# CRL delta '+' do bit 64, .crt, copias) tem de estar ausente ou ser arquivo
+# regular (sem pasta, link ou hardlink), conferido antes de configurar, do
+# restart, do -crl e de cada escrita; saida sem DN, caminho ou URL crua (so
+# tipo sanitizado, nome de arquivo e contagem); o desfazer valida destinos
+# antes do 1o -setreg e rele os tres valores antes do restart e antes de
+# desfeito_utc.
+#
 # Antes de QUALQUER escrita (RECUSADO, rc=2): host DC01 no dominio
 # delinea.lab, CA "Delinea Lab Issuing CA" Enterprise Root autoassinada com
 # um so certificado, sha256 igual ao -CaSha256, estado.json completo, coerente
 # e protegido, nenhuma pasta de estado do v1/v2, listas de publicacao validas
 # (http SO a nossa entrada exata em dc01.delinea.lab; escrita SO na pasta
 # canonica), CRLDeltaPeriodUnits legivel, nomes publicados sem '+' nem '%',
-# vdir CertEnroll canonico, sem desvio (reparse point) no caminho.
+# vdir CertEnroll canonico, sem desvio (reparse point) no caminho nem em
+# nenhum arquivo da pasta canonica, e nomes finais ausentes ou regulares.
 #
 # Acoes (-Acao): Estado (so le) | Publicar (a-d) | EmitirTeste (e, antes) |
 # Revogar (e, depois).
 # Saida: linhas "PASS|FAIL|NAO_MEDIDO ITEM detalhe". rc: 0 so PASS; 1 algum
 # FAIL; 2 uso, pre-condicao ou RECUSADO (nada escrito); 3 sem FAIL, com
-# NAO_MEDIDO. Nenhum segredo entra nem sai: so certificados, CRL e URLs.
+# NAO_MEDIDO. Nenhum segredo entra nem sai. A saida nao repete conteudo lido
+# do sistema (entrada de publicacao, vdir, URL do certificado, estado.json,
+# mensagem de excecao do .NET): so tipo sanitizado, nome de arquivo, flags,
+# serial, sha256 e contagem.
 #
 # Uso, no DC01, PowerShell como administrador:
 #   powershell -ExecutionPolicy Bypass -File .\adcs-empresa-v3.ps1 -Acao Publicar -CaSha256 <sha256 da CA do passo 1>
@@ -64,7 +79,7 @@ param(
 $ErrorActionPreference = "Stop"
 $script:Falhas = 0
 $script:NaoMedido = 0
-$script:Versao = "f9g-v3.1"
+$script:Versao = "f9g-v3.2"
 # Alvo UNICO. Constantes: nenhum parametro aponta outro alvo.
 $script:LabComputador = "DC01"
 $script:LabDominio = "delinea.lab"
@@ -128,8 +143,9 @@ function Test-ListaPlana($Lista) {
 }
 
 function Split-Entrada([string]$Entrada) {
-  # "65:C:\x\%3.crl" -> Flags 65, Local "C:\x\%3.crl". Sem flags: excecao.
-  if ($Entrada -notmatch "^(\d{1,4}):(.+)$") { throw "entrada de publicacao sem flags: '$Entrada'" }
+  # "65:C:\x\%3.crl" -> Flags 65, Local "C:\x\%3.crl". Sem flags: excecao
+  # (sem repetir a entrada: a mensagem pode ir para a saida).
+  if ($Entrada -notmatch "^(\d{1,4}):(.+)$") { throw "entrada de publicacao sem flags" }
   New-Object PSObject -Property @{ Flags = [int]$Matches[1]; Local = $Matches[2] }
 }
 
@@ -142,8 +158,8 @@ function Test-DestinoCanonico([string]$Local) {
   $pasta = [Environment]::ExpandEnvironmentVariables($Local.Substring(0, $i)).TrimEnd("\")
   $nome = $Local.Substring($i + 1)
   $can = [Environment]::ExpandEnvironmentVariables($script:CertEnroll).TrimEnd("\")
-  if ($pasta -ine $can) { return "pasta '$($Local.Substring(0, $i))' nao e a canonica '$($script:CertEnroll)'" }
-  if ($nome -eq "" -or $nome -eq "." -or $nome -eq ".." -or $nome.IndexOfAny([char[]]@('/', ':', '*', '?', '"', '<', '>', '|')) -ge 0) { return "nome de arquivo '$nome' invalido" }
+  if ($pasta -ine $can) { return "pasta nao e a canonica" }
+  if ($nome -eq "" -or $nome -eq "." -or $nome -eq ".." -or $nome.IndexOfAny([char[]]@('/', ':', '*', '?', '"', '<', '>', '|')) -ge 0) { return "nome de arquivo invalido" }
   ""
 }
 
@@ -154,20 +170,22 @@ function Test-Publicacao([string[]]$Atual, [string]$Desejada) {
   # pasta canonica: o certutil -crl escreve em TODOS os destinos com esses
   # bits, entao ldap (AD Configuration), UNC ou outra pasta seria escrita fora
   # do escopo. Entrada sem bit de escrita (so ponteiro no certificado) passa.
+  # Mensagem com a entrada SANITIZADA (flags e tipo), nunca a crua: DN, UNC e
+  # caminho nao vao para a saida (REPROVA 16189 item 3).
   $d = New-Object System.Collections.ArrayList
   $nossas = 0
   foreach ($e in @($Atual)) {
     if ([string]::IsNullOrEmpty($e)) { [void]$d.Add("entrada vazia na lista"); continue }
-    if ($e.Contains('\n') -or $e.Contains('"')) { [void]$d.Add("entrada nao representavel no certutil -setreg: '$e'"); continue }
+    if ($e.Contains('\n') -or $e.Contains('"')) { [void]$d.Add("entrada nao representavel no certutil -setreg (\n literal ou aspas)"); continue }
     try { $p = Split-Entrada $e } catch { [void]$d.Add($_.Exception.Message); continue }
     if ($e -ceq $Desejada) { $nossas++; continue }
-    if ($p.Local -match "^\s*https?://") { [void]$d.Add("URL web que nao e a deste script: '$e'"); continue }
+    if ($p.Local -match "^\s*https?://") { [void]$d.Add("URL web que nao e a deste script: " + (Format-EntradaSanitizada $e)); continue }
     if (($p.Flags -band $script:BitsEscrita) -ne 0) {
       $m = Test-DestinoCanonico $p.Local
-      if ($m) { [void]$d.Add("destino de escrita (flags $($p.Flags)) fora da pasta canonica: '$e' ($m)") }
+      if ($m) { [void]$d.Add("destino de escrita (flags $($p.Flags)) fora da pasta canonica: " + (Format-EntradaSanitizada $e) + " ($m)") }
     }
   }
-  if ($nossas -gt 1) { [void]$d.Add("entrada '$Desejada' repetida ($nossas vezes)") }
+  if ($nossas -gt 1) { [void]$d.Add("entrada http deste script repetida ($nossas vezes)") }
   # Sem virgula: quem chama embrulha em @().
   $d.ToArray()
 }
@@ -185,7 +203,7 @@ function Join-ParaCertutil([string[]]$Entradas) {
   # ou entrada com \n ou aspas nao e representavel: recusa.
   if (@($Entradas).Count -eq 0) { throw "lista vazia nao e representavel no certutil -setreg" }
   foreach ($e in $Entradas) {
-    if ([string]::IsNullOrEmpty($e) -or $e.Contains('\n') -or $e.Contains('"')) { throw "entrada nao representavel no certutil -setreg: '$e'" }
+    if ([string]::IsNullOrEmpty($e) -or $e.Contains('\n') -or $e.Contains('"')) { throw "entrada nao representavel no certutil -setreg (vazia, \n literal ou aspas)" }
   }
   [string]::Join('\n', $Entradas)
 }
@@ -211,6 +229,36 @@ function Get-NomesPublicados($Ca) {
   New-Object PSObject -Property @{ Crl = ($Ca.Ativa + ".crl"); Crt = ($Ca.Servidor + "_" + $Ca.Ativa + ".crt") }
 }
 
+function Get-NomesFinais($Ca) {
+  # Nomes FINAIS (expandidos) que a CA escreve na pasta canonica, a partir de
+  # TODA entrada com bit de escrita de CDP e AIA (parecer F-9k 16184 item 2):
+  # bit 1 -> CRL base (%9 vazio) ou certificado da CA; bit 64 -> CRL delta
+  # (%9 = '+'), mesmo com CRLDeltaPeriodUnits=0, porque o rollback pode
+  # restaurar a delta. Mais os nomes que o Publicar copia. Variaveis
+  # aceitas no nome: %1 (servidor), %3 (nome da CA), %4 e %8 (sufixos vazios:
+  # a trava exige um so certificado de CA) e %9. Qualquer outra (ou '%' solto)
+  # deixa o nome final ambiguo: divergencia. Saida sem caminho nem nome cru.
+  $nomes = New-Object System.Collections.ArrayList; $div = New-Object System.Collections.ArrayList
+  foreach ($lista in @(@{ Rot = "CDP"; Ent = @($Ca.Cdp) }, @{ Rot = "AIA"; Ent = @($Ca.Aia) })) {
+    $i = 0
+    foreach ($e in $lista.Ent) {
+      $i++
+      try { $p = Split-Entrada $e } catch { continue }
+      if (($p.Flags -band $script:BitsEscrita) -eq 0 -or (Test-DestinoCanonico $p.Local) -ne "") { continue }
+      $arq = $p.Local.Substring($p.Local.LastIndexOf("\") + 1)
+      # %10/%11 existem no certutil: '%1' seguido de digito tambem e ambiguo.
+      if ($arq -match "%(?![13489](?!\d))") { [void]$div.Add("$($lista.Rot) entrada $i (flags $($p.Flags)): nome com variavel fora de %1 %3 %4 %8 %9 (nome final ambiguo)"); continue }
+      $base = $arq.Replace("%1", "$($Ca.Servidor)").Replace("%3", "$($Ca.Ativa)").Replace("%4", "").Replace("%8", "")
+      if (($p.Flags -band 1) -ne 0) { [void]$nomes.Add((New-Object PSObject -Property @{ Rotulo = "$($lista.Rot)-$i-base"; Nome = $base.Replace("%9", "") })) }
+      if (($p.Flags -band 64) -ne 0) { [void]$nomes.Add((New-Object PSObject -Property @{ Rotulo = "$($lista.Rot)-$i-delta"; Nome = $base.Replace("%9", "+") })) }
+    }
+  }
+  $n = Get-NomesPublicados $Ca
+  [void]$nomes.Add((New-Object PSObject -Property @{ Rotulo = "copia-crl"; Nome = $n.Crl }))
+  [void]$nomes.Add((New-Object PSObject -Property @{ Rotulo = "copia-crt"; Nome = $n.Crt }))
+  New-Object PSObject -Property @{ Nomes = $nomes.ToArray(); Div = $div.ToArray() }
+}
+
 function Get-UrlPublicada([string]$Nome) { "http://" + $script:HostPki + "/CertEnroll/" + [Uri]::EscapeDataString($Nome) }
 
 function Test-VdirCanonico($Rc, [string[]]$Saida, [string]$Canonico) {
@@ -222,7 +270,7 @@ function Test-VdirCanonico($Rc, [string[]]$Saida, [string]$Canonico) {
   if ($l.Count -ne 1) { return "vdir $($script:VdirId): esperado 1 caminho, lido $($l.Count): nada criado" }
   $p = [Environment]::ExpandEnvironmentVariables($l[0]).TrimEnd("\")
   $c = [Environment]::ExpandEnvironmentVariables($Canonico).TrimEnd("\")
-  if ($p -ine $c) { return "vdir $($script:VdirId) aponta para '$($l[0])', esperado '$Canonico': nada criado" }
+  if ($p -ine $c) { return "vdir $($script:VdirId) aponta para outra pasta, nao a canonica: nada criado" }
   ""
 }
 
@@ -437,25 +485,26 @@ function Test-UrlEmpresa([string]$Url, [string]$NomeEsperado) {
   if ($Url.Contains("+")) { return "tem '+' (exigiria double-escape)" }
   $u = $null
   if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { return "nao e URL absoluta" }
-  if ($u.Scheme -ne "http") { return "esquema $($u.Scheme), esperado http" }
-  if ($u.Host -ne $script:HostPki) { return "host $($u.Host), esperado $($script:HostPki)" }
-  if (-not $u.IsDefaultPort) { return "porta $($u.Port), esperado 80" }
+  if ($u.Scheme -ne "http") { return "esquema diferente de http" }
+  if ($u.Host -ne $script:HostPki) { return "host diferente de $($script:HostPki)" }
+  if (-not $u.IsDefaultPort) { return "porta diferente de 80" }
   $caminho = [Uri]::UnescapeDataString($u.AbsolutePath)
-  if ($caminho -ine ("/CertEnroll/" + $NomeEsperado)) { return "caminho '$caminho', esperado /CertEnroll/$NomeEsperado" }
+  if ($caminho -ine ("/CertEnroll/" + $NomeEsperado)) { return "caminho diferente de /CertEnroll/$NomeEsperado" }
   ""
 }
 
 function Test-LeafUrls($U, $Nomes) {
   # O certificado emitido DEPOIS da configuracao: exatamente uma URL http de
   # CDP e uma de caIssuers, as nossas; nenhuma URL de OCSP (fora do escopo).
+  # Mensagens com contagem e motivo, sem a URL lida do certificado.
   $d = New-Object System.Collections.ArrayList
   $cdp = @($U.Cdp | Where-Object { $_ -match "^https?://" })
   $cai = @($U.CaIssuers | Where-Object { $_ -match "^https?://" })
-  if ($cdp.Count -ne 1) { [void]$d.Add("CDP http: esperado 1, lido $($cdp.Count) [" + ($cdp -join ", ") + "]") }
-  else { $m = Test-UrlEmpresa $cdp[0] $Nomes.Crl; if ($m) { [void]$d.Add("CDP $($cdp[0]): $m") } }
-  if ($cai.Count -ne 1) { [void]$d.Add("caIssuers http: esperado 1, lido $($cai.Count) [" + ($cai -join ", ") + "]") }
-  else { $m = Test-UrlEmpresa $cai[0] $Nomes.Crt; if ($m) { [void]$d.Add("caIssuers $($cai[0]): $m") } }
-  if (@($U.Ocsp).Count -gt 0) { [void]$d.Add("AIA traz OCSP [" + (@($U.Ocsp) -join ", ") + "]: fora do escopo do v3") }
+  if ($cdp.Count -ne 1) { [void]$d.Add("CDP http: esperado 1, lido $($cdp.Count)") }
+  else { $m = Test-UrlEmpresa $cdp[0] $Nomes.Crl; if ($m) { [void]$d.Add("CDP http: $m") } }
+  if ($cai.Count -ne 1) { [void]$d.Add("caIssuers http: esperado 1, lido $($cai.Count)") }
+  else { $m = Test-UrlEmpresa $cai[0] $Nomes.Crt; if ($m) { [void]$d.Add("caIssuers http: $m") } }
+  if (@($U.Ocsp).Count -gt 0) { [void]$d.Add("AIA traz $(@($U.Ocsp).Count) URL(s) de OCSP: fora do escopo do v3") }
   $d.ToArray()
 }
 
@@ -474,16 +523,17 @@ function Test-FatosDoLab($F) {
   $esp = Format-Sha $F.CaShaEsperado
   if ($esp -eq "") { [void]$d.Add("sem -CaSha256 (o sha256 da CA medido no passo 1): sem ancora, nada e escrito") }
   elseif ($esp -ne (Format-Sha $F.CaSha256)) { [void]$d.Add("sha256 da CA $($F.CaSha256) difere do -CaSha256 informado") }
-  foreach ($p in @($F.PastasAntigasPresentes)) { if ($p) { [void]$d.Add("pasta de estado do v1/v2 presente ($p): o v2 (NO-GO) pode ter rodado; conferir a mao") } }
+  foreach ($p in @($F.PastasAntigasPresentes)) { if ($p) { [void]$d.Add("pasta de estado do v1/v2 (atlas-m100-f9b) presente: o v2 (NO-GO) pode ter rodado; conferir a mao") } }
   $e = $F.Estado
   foreach ($x in @(Test-RegrasAcl $F.AclPasta "pasta de estado")) { if ($F.PastaExiste) { [void]$d.Add($x) } }
   foreach ($x in @(Test-RegrasAcl $F.AclEstado "estado.json" $false)) { if ($null -ne $e) { [void]$d.Add($x) } }
   if ($null -ne $e) {
-    if ("$($e.versao)" -cne $script:Versao) { [void]$d.Add("estado.json de versao '$($e.versao)', esperado $($script:Versao)") }
-    if ("$($e.host)" -ine "$($F.Computador)") { [void]$d.Add("estado.json do host '$($e.host)'") }
-    if ("$($e.ca)" -cne "$($F.CaConfig)") { [void]$d.Add("estado.json da CA '$($e.ca)', ativa '$($F.CaConfig)'") }
-    if ((Format-Sha $e.ca_sha256) -ne (Format-Sha $F.CaSha256)) { [void]$d.Add("estado.json de outro certificado de CA ($($e.ca_sha256))") }
-  } elseif ($F.PastaEstadoComArquivos) { [void]$d.Add("$($script:Pasta) tem arquivos e nao tem estado.json (estado ambiguo)") }
+    # Conteudo do estado.json nao vai para a saida: so o campo que diverge.
+    if ("$($e.versao)" -cne $script:Versao) { [void]$d.Add("estado.json de outra versao, esperado $($script:Versao)") }
+    if ("$($e.host)" -ine "$($F.Computador)") { [void]$d.Add("estado.json de outro host") }
+    if ("$($e.ca)" -cne "$($F.CaConfig)") { [void]$d.Add("estado.json de outra CA (config)") }
+    if ((Format-Sha $e.ca_sha256) -ne (Format-Sha $F.CaSha256)) { [void]$d.Add("estado.json de outro certificado de CA (sha256)") }
+  } elseif ($F.PastaEstadoComArquivos) { [void]$d.Add("pasta de estado (atlas-m100-f9g) tem arquivos e nao tem estado.json (estado ambiguo)") }
   $d.ToArray()
 }
 
@@ -535,7 +585,7 @@ function Test-EstadoCoerente($Est, $Ca) {
     $at = Get-ValorAtual $Ca "$($v.nome)"
     $eOrig = Test-ListaIgual $at @($v.original); $eGrav = Test-ListaIgual $at @($v.gravado)
     if (-not $eOrig -and -not $eGrav) {
-      [void]$d.Add("$($v.nome) mudou fora deste script: atual [" + (@($at) -join " | ") + "]")
+      [void]$d.Add("$($v.nome) mudou fora deste script: atual com " + @($at).Count + " item(ns), nem o original nem o gravado")
     } elseif ($eGrav -and -not $eOrig -and "$($v.situacao)" -ceq "original") {
       [void]$d.Add("$($v.nome) ja esta no valor gravado sem intencao registrada (situacao original): autoria nao provada")
     }
@@ -557,9 +607,9 @@ function Test-EstadoCompleto($Est) {
     $m = @($vals | Where-Object { "$($_.nome)" -ceq $nome })
     if ($m.Count -ne 1) { [void]$d.Add("estado.json: $nome aparece $($m.Count) vez(es), esperado 1"); continue }
     $v = $m[0]
-    if ("$($v.tipo)" -cne $tipo) { [void]$d.Add("estado.json: $nome com tipo '$($v.tipo)', esperado $tipo"); continue }
+    if ("$($v.tipo)" -cne $tipo) { [void]$d.Add("estado.json: $nome com tipo inesperado, esperado $tipo"); continue }
     if (-not (Test-ListaPlana $v.original) -or -not (Test-ListaPlana $v.gravado)) { [void]$d.Add("estado.json: $nome nao e lista plana"); continue }
-    if ($script:Situacoes -cnotcontains "$($v.situacao)") { [void]$d.Add("estado.json: $nome com situacao '$($v.situacao)' desconhecida") }
+    if ($script:Situacoes -cnotcontains "$($v.situacao)") { [void]$d.Add("estado.json: $nome com situacao desconhecida") }
     $orig = @($v.original)
     if ($tipo -eq "dword") {
       if ($orig.Count -ne 1 -or (Test-Delta "$($orig[0])")) { [void]$d.Add("estado.json: $nome original ilegivel") }
@@ -596,14 +646,14 @@ function Test-EstadoAplicado($Est, $Ca) {
 
 function Test-RegrasAcl($Acl, [string]$Rotulo, [bool]$Pasta = $true) {
   # ACL da pasta/arquivo de estado. Pasta: protegida (sem heranca do
-  # ProgramData), dono Administradores/SYSTEM. Pasta e arquivo: toda regra
-  # Allow so para Administradores ou SYSTEM (o arquivo herda da pasta
-  # protegida). Entrada: { Protegida; Dono (SID); Regras = @({ Sid; Tipo }) },
-  # lida por Get-AclLocal.
+  # ProgramData). Pasta E arquivo: dono Administradores/SYSTEM (o dono pode
+  # reescrever a DACL; REPROVA 16189 item 1) e toda regra Allow so para
+  # Administradores ou SYSTEM (o arquivo herda da pasta protegida). Entrada:
+  # { Protegida; Dono (SID); Regras = @({ Sid; Tipo }) }, lida por Get-AclLocal.
   $d = New-Object System.Collections.ArrayList
   if ($null -eq $Acl) { [void]$d.Add("${Rotulo}: ACL nao lida"); return $d.ToArray() }
   if ($Pasta -and -not $Acl.Protegida) { [void]$d.Add("${Rotulo}: ACL herda do pai (nao protegida)") }
-  if ($Pasta -and $script:SidsEstado -cnotcontains "$($Acl.Dono)") { [void]$d.Add("${Rotulo}: dono $($Acl.Dono) nao e Administradores/SYSTEM") }
+  if ($script:SidsEstado -cnotcontains "$($Acl.Dono)") { [void]$d.Add("${Rotulo}: dono $($Acl.Dono) nao e Administradores/SYSTEM") }
   $admin = 0
   foreach ($r in @($Acl.Regras)) {
     if ("$($r.Tipo)" -ne "Allow") { continue }
@@ -632,6 +682,17 @@ function Get-PlanoDesfazer($Est, $Ca) {
     [void]$r.Add((New-Object PSObject -Property @{ nome = "$($v.nome)"; tipo = "$($v.tipo)"; acao = $acao; original = @($v.original) }))
   }
   $r.ToArray()
+}
+
+function Test-NoOriginal($Est, $Ca) {
+  # Desfazer: cada um dos tres valores registrados, relido AGORA, igual ao
+  # original. Chamada antes do restart e antes de desfeito_utc (REPROVA 16189
+  # item 5): um terceiro que mexe durante a restauracao nao vira "desfeito".
+  $d = New-Object System.Collections.ArrayList
+  foreach ($v in @($Est.valores)) {
+    if (-not (Test-ListaIgual (Get-ValorAtual $Ca "$($v.nome)") @($v.original))) { [void]$d.Add("$($v.nome) relido difere do original") }
+  }
+  $d.ToArray()
 }
 
 function Get-AcaoArquivo([string]$ShaAtual, [string]$ShaNovo, $Reg) {
@@ -710,6 +771,15 @@ function New-PedidoEfemero([string]$Cn) {
 
 function Say([string]$Texto) { [Console]::Out.WriteLine($Texto) }
 
+function Format-Excecao($Erro) {
+  # Mensagem de throw "texto" do proprio script sai (ja escrita sem caminho,
+  # DN ou URL); a de .NET/cmdlet pode trazer caminho ou URL: sai so o tipo
+  # (REPROVA 16189 item 3).
+  $e = $Erro.Exception
+  if ($e.GetType() -eq [System.Management.Automation.RuntimeException] -and $null -eq $e.InnerException) { return $e.Message }
+  "excecao " + $e.GetType().Name + " (detalhe do sistema omitido: pode conter caminho)"
+}
+
 function Write-Linha([string]$Estado, [string]$Item, [string]$Detalhe) {
   Say ("{0,-10} {1,-14} {2}" -f $Estado, $Item, $Detalhe)
   if ($Estado -eq "FAIL") { $script:Falhas++ }
@@ -733,6 +803,13 @@ function Save-Estado($Est) {
   $tmp = $script:ArqEstado + ".tmp"
   $Est | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII -LiteralPath $tmp
   Move-Item -Force -LiteralPath $tmp -Destination $script:ArqEstado
+  # Dono e ACL conferidos a CADA troca, antes de confiar no arquivo (parecer
+  # F-9k 16184 item 3): o arquivo novo pode sair com o dono padrao do token.
+  $dacl = @(Test-RegrasAcl (Get-AclLocal $script:ArqEstado) "estado.json" $false)
+  if ($dacl.Count -gt 0) {
+    foreach ($x in $dacl) { Write-Linha FAIL "ESTADO-ACL" $x }
+    throw "estado.json gravado sem dono/ACL so de Administradores/SYSTEM: parado antes de confiar nele"
+  }
   $lido = Read-Estado
   foreach ($v in @($Est.valores)) {
     $l = @($lido.valores | Where-Object { $_.nome -eq $v.nome })
@@ -747,7 +824,7 @@ function Set-Campo($Obj, [string]$Nome, $Valor) { $Obj | Add-Member -NotePropert
 
 function Get-ShaArquivo([string]$Caminho) {
   if (Test-Path -LiteralPath $Caminho -PathType Leaf) { return (Get-Sha256Hex ([IO.File]::ReadAllBytes($Caminho))) }
-  if (Test-Path -LiteralPath $Caminho) { throw "$Caminho existe e nao e arquivo: recusado" }
+  if (Test-Path -LiteralPath $Caminho) { throw "nome existe e nao e arquivo: recusado" }
   $null
 }
 
@@ -813,7 +890,7 @@ function Get-Url([string]$Url) {
   # respondeu e o corpo; quem chama exige 200 direto. Erro de transporte sem
   # resposta HTTP sobe como excecao.
   $req = [System.Net.WebRequest]::Create($Url)
-  if ($req -isnot [System.Net.HttpWebRequest]) { throw "URL nao e http: $Url" }
+  if ($req -isnot [System.Net.HttpWebRequest]) { throw "URL nao e http" }
   $req.AllowAutoRedirect = $false
   $req.Proxy = $null
   $req.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
@@ -857,14 +934,51 @@ function New-PastaProtegida([string]$Caminho) {
 function Test-PastaSemDesvio([string]$Caminho) {
   # A pasta tem de existir, ser pasta, e nem ela nem um ancestral pode ser
   # reparse point (junction/symlink): a escrita iria para outro lugar.
-  if (-not (Test-Path -LiteralPath $Caminho -PathType Container)) { return "pasta $Caminho ausente" }
+  if (-not (Test-Path -LiteralPath $Caminho -PathType Container)) { return "pasta canonica ausente" }
   $p = $Caminho
   while (-not [string]::IsNullOrEmpty($p)) {
     $i = Get-Item -Force -LiteralPath $p
-    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "$p e reparse point (junction/symlink): escrita desviada" }
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return "pasta canonica (ou um ancestral) e reparse point (junction/symlink): escrita desviada" }
     $p = Split-Path -Parent $p
   }
   ""
+}
+
+function Test-ArquivosSemDesvio([string]$Caminho) {
+  # Arquivo FINAL (REPROVA 16189 item 2): a CA escreve por NOME (%3%8.crl,
+  # %1_%3%4.crt) no -crl e no restart, e seguiria um link para fora da pasta.
+  # Nao expande os nomes: QUALQUER entrada reparse point (symlink/junction,
+  # inclusive pendurada) na pasta canonica recusa. Saida so com a contagem.
+  if (-not (Test-Path -LiteralPath $Caminho -PathType Container)) { return "pasta canonica ausente" }
+  $n = @((New-Object IO.DirectoryInfo($Caminho)).EnumerateFileSystemInfos() | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count
+  if ($n -gt 0) { return "pasta canonica com $n entrada(s) reparse point (symlink/junction): escrita da CA seria desviada" }
+  ""
+}
+
+function Test-ArquivosFinais($Ca) {
+  # Cada nome FINAL de Get-NomesFinais na pasta canonica tem de estar AUSENTE
+  # ou ser arquivo REGULAR: nem pasta, nem reparse point, nem hardlink (um
+  # hardlink e o mesmo arquivo em outro lugar: a escrita da CA o alteraria).
+  # Parecer F-9k 16184 item 2. Devolve divergencias, so com o rotulo.
+  $r = Get-NomesFinais $Ca
+  $d = New-Object System.Collections.ArrayList
+  foreach ($x in @($r.Div)) { [void]$d.Add($x) }
+  if (-not (Test-Path -LiteralPath $script:CertEnroll -PathType Container)) { [void]$d.Add("pasta canonica ausente"); return $d.ToArray() }
+  $todas = @((New-Object IO.DirectoryInfo($script:CertEnroll)).EnumerateFileSystemInfos())
+  foreach ($n in @($r.Nomes)) {
+    $achou = @($todas | Where-Object { $_.Name -ieq $n.Nome })
+    if ($achou.Count -eq 0) { continue }
+    $m = ""
+    if ($achou.Count -gt 1) { $m = "mais de uma entrada com o mesmo nome (caixa diferente)" }
+    elseif ($achou[0] -isnot [IO.FileInfo]) { $m = "existe e nao e arquivo (pasta)" }
+    elseif (($achou[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $m = "e reparse point (symlink/junction)" }
+    else {
+      $lt = "$((Get-Item -Force -LiteralPath $achou[0].FullName).LinkType)"
+      if ($lt -ne "") { $m = "e link ($lt): a escrita alteraria o arquivo em outro lugar" }
+    }
+    if ($m) { [void]$d.Add("arquivo final $($n.Rotulo) $m") }
+  }
+  $d.ToArray()
 }
 
 function Restart-CertSvc { Restart-Service -Name CertSvc -Force }
@@ -965,6 +1079,8 @@ function Test-DestinosAgora {
   $vd = Get-Vdir
   $m = Test-VdirCanonico $vd.Rc @($vd.Saida) $script:CertEnroll; if ($m) { [void]$d.Add($m) }
   $m = Test-PastaSemDesvio $script:CertEnroll; if ($m) { [void]$d.Add($m) }
+  $m = Test-ArquivosSemDesvio $script:CertEnroll; if ($m) { [void]$d.Add($m) }
+  foreach ($x in @(Test-ArquivosFinais $ca)) { [void]$d.Add($x) }
   $d.ToArray()
 }
 
@@ -994,30 +1110,30 @@ function Publish-Arquivo($Est, [string]$Chave, [string]$Nome, [byte[]]$Bytes) {
   $novo = Get-Sha256Hex $Bytes
   $reg = $null
   foreach ($a in @($Est.arquivos)) { if ($a -and "$($a.chave)" -eq $Chave) { $reg = $a } }
-  if ($null -ne $reg -and "$($reg.caminho)" -ne $caminho) { Write-Linha FAIL "ARQ-$Chave" "estado registra '$Chave' em outro caminho ($($reg.caminho)): nada escrito"; return }
-  try { $atual = Get-ShaArquivo $caminho } catch { Write-Linha FAIL "ARQ-$Chave" "$caminho ilegivel ($($_.Exception.Message)): nada escrito"; return }
+  if ($null -ne $reg -and "$($reg.caminho)" -ne $caminho) { Write-Linha FAIL "ARQ-$Chave" "estado registra '$Chave' em outro caminho: nada escrito"; return }
+  try { $atual = Get-ShaArquivo $caminho } catch { Write-Linha FAIL "ARQ-$Chave" ("'$Nome' ilegivel (" + (Format-Excecao $_) + "): nada escrito"); return }
   $acao = Get-AcaoArquivo $atual $novo $reg
   switch ($acao) {
-    "igual" { Write-Linha PASS "ARQ-$Chave" "$caminho ja igual (sha256 $novo): nada escrito" }
-    "recusar" { Write-Linha FAIL "ARQ-$Chave" "$caminho existe com outro conteudo (sha256 $atual) e nao e deste script: nada sobrescrito" }
+    "igual" { Write-Linha PASS "ARQ-$Chave" "'$Nome' ja igual (sha256 $novo): nada escrito" }
+    "recusar" { Write-Linha FAIL "ARQ-$Chave" "'$Nome' existe com outro conteudo (sha256 $atual) e nao e deste script: nada sobrescrito" }
     default {
       $alvo = $caminho
       if ($acao -eq "atualizar") { $alvo = $caminho + ".f9g-novo" }
       $fs = [IO.File]::Open($alvo, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
       try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
-      if ((Get-ShaArquivo $alvo) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "$alvo relido difere do gravado"; return }
+      if ((Get-ShaArquivo $alvo) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "'$Nome' (temporario) relido difere do gravado"; return }
       if ($acao -eq "atualizar") {
         # O nosso tem de continuar intacto ate a troca.
-        if ((Get-ShaArquivo $caminho) -ne "$($reg.sha256_gravado)") { Write-Linha FAIL "ARQ-$Chave" "$caminho mudou durante a atualizacao: $alvo deixado para conferencia"; return }
+        if ((Get-ShaArquivo $caminho) -ne "$($reg.sha256_gravado)") { Write-Linha FAIL "ARQ-$Chave" "'$Nome' mudou durante a atualizacao: '$Nome.f9g-novo' deixado para conferencia"; return }
         Move-Item -Force -LiteralPath $alvo -Destination $caminho
-        if ((Get-ShaArquivo $caminho) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "$caminho relido difere do gravado"; return }
+        if ((Get-ShaArquivo $caminho) -ne $novo) { Write-Linha FAIL "ARQ-$Chave" "'$Nome' relido difere do gravado"; return }
         $reg.sha256_gravado = $novo
       } else {
         $reg = New-Object PSObject -Property @{ chave = $Chave; caminho = $caminho; criado = $true; sha256_gravado = $novo }
         Set-Campo $Est "arquivos" (@(@($Est.arquivos) | Where-Object { $_ }) + $reg)
       }
       Save-Estado $Est
-      Write-Linha PASS "ARQ-$Chave" "$caminho $acao (sha256 $novo)"
+      Write-Linha PASS "ARQ-$Chave" "'$Nome' $acao na pasta canonica (sha256 $novo)"
     }
   }
 }
@@ -1025,13 +1141,14 @@ function Publish-Arquivo($Est, [string]$Chave, [string]$Nome, [byte[]]$Bytes) {
 function Test-Http([string]$Item, [string]$Url, [string]$NomeEsperado, [byte[]]$Esperado) {
   # A URL e conferida ANTES do acesso (http, dc01.delinea.lab:80,
   # /CertEnroll/<nome>); um GET, sem redirect; PASS so com status 200 LIDO
-  # da resposta, da propria URL, e corpo igual ao esperado.
+  # da resposta, da propria URL, e corpo igual ao esperado. A saida cita o
+  # nome esperado, nunca a URL (que pode vir do certificado).
   $m = Test-UrlEmpresa $Url $NomeEsperado
-  if ($m) { Write-Linha FAIL $Item "$Url : recusada antes do acesso ($m)"; return $null }
-  try { $r = Get-Url $Url } catch { Write-Linha FAIL $Item "$Url : $($_.Exception.Message)"; return $null }
-  if ($r.Status -ne 200) { Write-Linha FAIL $Item "$Url : HTTP $($r.Status), esperado 200 direto (redirect nao e seguido)"; return $null }
-  if ((Get-Sha256Hex $r.Bytes) -ne (Get-Sha256Hex $Esperado)) { Write-Linha FAIL $Item "$Url : HTTP 200 com $($r.Bytes.Length) bytes diferentes do da CA"; return $null }
-  Write-Linha PASS $Item "$Url : HTTP 200 direto (sem redirect), $($r.Bytes.Length) bytes, igual ao da CA"
+  if ($m) { Write-Linha FAIL $Item "URL de '$NomeEsperado' recusada antes do acesso ($m)"; return $null }
+  try { $r = Get-Url $Url } catch { Write-Linha FAIL $Item ("GET de '$NomeEsperado': " + (Format-Excecao $_)); return $null }
+  if ($r.Status -ne 200) { Write-Linha FAIL $Item "GET de '$NomeEsperado': HTTP $($r.Status), esperado 200 direto (redirect nao e seguido)"; return $null }
+  if ((Get-Sha256Hex $r.Bytes) -ne (Get-Sha256Hex $Esperado)) { Write-Linha FAIL $Item "GET de '$NomeEsperado': HTTP 200 com $($r.Bytes.Length) bytes diferentes do da CA"; return $null }
+  Write-Linha PASS $Item "GET de '$NomeEsperado' em $($script:HostPki)/CertEnroll: HTTP 200 direto (sem redirect), $($r.Bytes.Length) bytes, igual ao da CA"
   , $r.Bytes
 }
 
@@ -1086,11 +1203,13 @@ function Invoke-Publicar([string]$CaShaEsperado) {
   $vd = Get-Vdir
   $div = @(Test-PreConfig $ca $est @($vd.Saida) $vd.Rc)
   $m = Test-PastaSemDesvio $script:CertEnroll; if ($m) { $div += $m }
+  $m = Test-ArquivosSemDesvio $script:CertEnroll; if ($m) { $div += $m }
+  foreach ($x in @(Test-ArquivosFinais $ca)) { $div += $x }
   if ($div.Count -gt 0) {
     foreach ($x in $div) { Say ("RECUSADO   PRE-CONFIG     " + $x) }
     throw (Get-Recusa "validacao antes de configurar: $($div.Count) divergencia(s); NADA foi escrito")
   }
-  Write-Linha PASS "PRE-CONFIG" "listas validas (escrita so na pasta canonica), delta legivel ($($ca.Delta)), nomes sem '+', vdir $($script:VdirId) -> $($script:CertEnroll)"
+  Write-Linha PASS "PRE-CONFIG" "listas validas (escrita so na pasta canonica), delta legivel ($($ca.Delta)), nomes sem '+', vdir $($script:VdirId) na pasta canonica, sem reparse point"
   $alvos = @(Get-ValoresAlvo $ca)
   if ($null -eq $est) {
     if (-not (Test-Path -LiteralPath $script:Pasta)) { New-PastaProtegida $script:Pasta }
@@ -1102,9 +1221,7 @@ function Invoke-Publicar([string]$CaShaEsperado) {
       ca = $f.CaConfig; ca_sha256 = $f.CaSha256; valores = $vals; restartPendente = $false; arquivos = @(); leaf = $null; publicado_utc = $null
     }
     Save-Estado $est
-    $dacl = @(Test-RegrasAcl (Get-AclLocal $script:ArqEstado) "estado.json" $false)
-    if ($dacl.Count -gt 0) { foreach ($x in $dacl) { Write-Linha FAIL "ESTADO-ACL" $x }; return }
-    Write-Linha PASS "BACKUP" "valores originais em $($script:ArqEstado) (listas planas, relidas; ACL so Administradores/SYSTEM)"
+    Write-Linha PASS "BACKUP" "valores originais no estado.json (listas planas, relidas; dono e ACL so Administradores/SYSTEM)"
   } else {
     if (-not [string]::IsNullOrEmpty("$($est.publicado_utc)")) { $est.publicado_utc = $null; Save-Estado $est }
     Write-Linha PASS "BACKUP" "estado.json de $($est.criado_utc) mantido (rerun)"
@@ -1123,13 +1240,16 @@ function Invoke-Publicar([string]$CaShaEsperado) {
     } else { Write-Linha FAIL "REG-$($a.nome)" ("certutil -setreg rc=$($r.Rc); relido difere do gravado"); return }
   }
   if ($est.restartPendente) {
+    # O restart tambem faz a CA escrever (certificado nos destinos locais):
+    # destinos relidos antes, como no -crl.
+    if (-not (Assert-DestinosAgora "CERTSVC" "reiniciar o CertSvc")) { return }
     if (-not (Restart-Ca $est)) { return }
     $est.restartPendente = $false; Save-Estado $est
   } else { Write-Linha PASS "CERTSVC" "configuracao sem mudanca e sem restart pendente: CertSvc NAO reiniciado" }
   if (-not (Publish-Crl $est $ca)) { return }
 
   $nomes = Get-NomesPublicados $ca
-  try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" $_.Exception.Message; return }
+  try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" (Format-Excecao $_); return }
   foreach ($x in @(Test-CrlDaCa $crl $caDer)) { Write-Linha FAIL "CRL-LIDA" $x }
   if ($script:Falhas -gt 0) { return }
   Publish-Arquivo $est "crl" $nomes.Crl $crl
@@ -1162,8 +1282,8 @@ function Get-LeafAgora($Reg, $Ca, [byte[]]$CaDer) {
   $d = New-Object System.Collections.ArrayList
   $fixo = Join-Path $script:Pasta "leaf-revogar.cer"
   $der = $null; $linha = $null
-  if ("$($Reg.arquivo)" -cne $fixo) { [void]$d.Add("arquivo do leaf '$($Reg.arquivo)' nao e o fixo $fixo") }
-  elseif ("$($Reg.cn)" -cne $script:LeafCn) { [void]$d.Add("CN do leaf '$($Reg.cn)' nao e $($script:LeafCn)") }
+  if ("$($Reg.arquivo)" -cne $fixo) { [void]$d.Add("arquivo do leaf registrado nao e o fixo leaf-revogar.cer da pasta de estado") }
+  elseif ("$($Reg.cn)" -cne $script:LeafCn) { [void]$d.Add("CN do leaf registrado nao e $($script:LeafCn)") }
   else {
     $der = (Read-DerArquivo ([IO.File]::ReadAllBytes($fixo)) "CERTIFICATE").Der
     $linha = Get-LinhaCa $Ca.Config $Reg.requestId
@@ -1182,7 +1302,7 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   $cn = $script:LeafCn
   $req = Join-Path $script:Pasta "leaf-revogar.req"
   $cer = Join-Path $script:Pasta "leaf-revogar.cer"
-  foreach ($x in @($req, $cer)) { if (Test-Path -LiteralPath $x) { throw (Get-Recusa "$x existe sem leaf no estado.json; nada apagado") } }
+  foreach ($x in @($req, $cer)) { if (Test-Path -LiteralPath $x) { throw (Get-Recusa ((Split-Path -Leaf $x) + " existe na pasta de estado sem leaf no estado.json; nada apagado")) } }
   $csr = New-PedidoEfemero $cn
   [IO.File]::WriteAllText($req, (ConvertTo-Pem $csr "NEW CERTIFICATE REQUEST"))
   # Intencao ANTES do pedido: queda entre o -submit e o registro nao vira
@@ -1192,7 +1312,7 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   $r = Invoke-Nativo "certreq" @("-q", "-submit", "-config", $ca.Config, "-attrib", "CertificateTemplate:$($script:TemplateLeaf)", $req, $cer)
   $rid = "?"
   foreach ($l in $r.Saida) { if ($l -match "RequestId:\s*`"?(\d+)") { $rid = $Matches[1]; break } }
-  if ($r.Rc -ne 0 -or -not (Test-Path -LiteralPath $cer)) { Write-Linha FAIL "LEAF" "certreq -submit rc=$($r.Rc) RequestId=$rid : $($r.Saida -join ' ')"; return }
+  if ($r.Rc -ne 0 -or -not (Test-Path -LiteralPath $cer)) { Write-Linha FAIL "LEAF" "certreq -submit rc=$($r.Rc) RequestId=$rid (saida do certreq omitida: pode conter caminho)"; return }
   $c = Read-DerArquivo ([IO.File]::ReadAllBytes($cer)) "CERTIFICATE"
   $n = Get-CertNomes $c.Der
   Set-Campo $reg "serial" $n.Serial; Set-Campo $reg "requestId" $rid; Set-Campo $reg "sha256" (Get-Sha256Hex $c.Der); Set-Campo $reg "emissor_sha256" (Get-Sha256Hex $caDer)
@@ -1200,16 +1320,16 @@ function Invoke-EmitirTeste([string]$CaShaEsperado) {
   if ($div.Count -gt 0) { Save-Estado $est; foreach ($x in $div) { Write-Linha FAIL "LEAF" $x }; return }
   # Vinculado (nosso, provado) mas ainda NAO conferido: "emitido" so no fim.
   $reg.situacao = "vinculado"; Save-Estado $est
-  Write-Linha PASS "LEAF" "CN=$cn serial=$($n.Serial) RequestId=$rid formato=$($c.Formato), chave publica = a do pedido efemero"
+  Write-Linha PASS "LEAF" "leaf '$cn' serial=$($n.Serial) RequestId=$rid formato=$($c.Formato), chave publica = a do pedido efemero"
   $u = Get-LeafUrls $c.Der
-  Say ("# leaf CDP=[" + (@($u.Cdp) -join ", ") + "] caIssuers=[" + (@($u.CaIssuers) -join ", ") + "] OCSP=[" + (@($u.Ocsp) -join ", ") + "]")
+  Say ("# leaf: " + @($u.Cdp).Count + " URL(s) de CDP, " + @($u.CaIssuers).Count + " de caIssuers, " + @($u.Ocsp).Count + " de OCSP")
   $div = @(Test-LeafUrls $u $nomes)
   foreach ($x in $div) { Write-Linha FAIL "LEAF-URLS" $x }
   if ($div.Count -gt 0) { return }
   Write-Linha PASS "LEAF-URLS" "CDP e caIssuers http exatos em $($script:HostPki)/CertEnroll, sem OCSP"
   [void](Test-Http "HTTP-AIA-LEAF" @($u.CaIssuers | Where-Object { $_ -like "http://*" })[0] $nomes.Crt $caDer)
   # A CRL servida tem de ser a ATUAL da CA (bytes) antes de declarar good.
-  try { $crlCa = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-ANTES" $_.Exception.Message; return }
+  try { $crlCa = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-ANTES" (Format-Excecao $_); return }
   $crlHttp = Test-Http "HTTP-CRL-ANTES" @($u.Cdp | Where-Object { $_ -like "http://*" })[0] $nomes.Crl $crlCa
   if ($null -ne $crlHttp) { Test-CrlSerial "CRL-ANTES" $crlHttp $caDer $n.Serial "good" }
   if ($script:Falhas -gt 0) { return }
@@ -1223,7 +1343,7 @@ function Invoke-Revogar([string]$CaShaEsperado) {
   $est = Get-EstadoAplicado $f
   $ca = $f.Ca; $caDer = $f.CaDer
   $reg = $est.leaf
-  if ($null -eq $reg -or @("vinculado", "emitido") -cnotcontains "$($reg.situacao)") { throw (Get-Recusa "sem leaf vinculado no estado.json (situacao '$($reg.situacao)'): rode -Acao EmitirTeste; nada revogado") }
+  if ($null -eq $reg -or @("vinculado", "emitido") -cnotcontains "$($reg.situacao)") { throw (Get-Recusa "sem leaf vinculado no estado.json: rode -Acao EmitirTeste; nada revogado") }
   $l = Get-LeafAgora $reg $ca $caDer
   if (@($l.Div).Count -gt 0) { foreach ($x in @($l.Div)) { Write-Linha FAIL "REVOGA" $x }; return }
   $linha = $l.Linha; $der = $l.Der
@@ -1243,7 +1363,7 @@ function Invoke-Revogar([string]$CaShaEsperado) {
   }
   if (-not (Publish-Crl $est $ca)) { return }
   $nomes = Get-NomesPublicados $ca
-  try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" $_.Exception.Message; return }
+  try { $crl = Get-CrlAtual $ca.Config } catch { Write-Linha FAIL "CRL-LIDA" (Format-Excecao $_); return }
   Publish-Arquivo $est "crl" $nomes.Crl $crl
   if ($script:Falhas -gt 0) { return }
   $u = Get-LeafUrls $der
@@ -1272,7 +1392,7 @@ try {
   }
 } catch {
   if ($_.Exception.Message -like "RECUSADO:*") { Say $_.Exception.Message; $recusado = $true }
-  else { Write-Linha FAIL "EXCECAO" ($_.Exception.Message + " (linha " + $_.InvocationInfo.ScriptLineNumber + ")") }
+  else { Write-Linha FAIL "EXCECAO" ((Format-Excecao $_) + " (linha " + $_.InvocationInfo.ScriptLineNumber + ")") }
 }
 Say ("# fim adcs-empresa-v3 acao=$Acao falhas=" + $script:Falhas + " nao_medido=" + $script:NaoMedido + " recusado=" + $recusado)
 if ($recusado) { exit 2 }

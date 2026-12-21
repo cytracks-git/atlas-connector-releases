@@ -1,14 +1,16 @@
 # APLICAR-F9G - ADCS do lab: CDP/AIA por HTTP, CRL delta desligada (escopo minimo)
 
-Card F-9g `t_b1cfc2d9`, **rodada 2 (v3.1)**. Substitui o F-9b/F-9d: os scripts v2
+Card F-9g `t_b1cfc2d9`, **rodada 3 (v3.2)**. Substitui o F-9b/F-9d: os scripts v2
 levaram **NO-GO** do CISO (F-9e `t_498a8d6d`, parecer 16170) e **nao devem ser
 rodados**, nem o desfazer v2. A rodada 1 do v3 (publico `3bfed3fe`, privado
-`64f064a4`) levou REPROVA do revisor (16178) e NO-GO do CISO (F-9i, 16176): tambem
-**nao deve ser rodada**. **Este roteiro so roda depois da revisao independente e do
-re-gate CISO do v3.1.** Quem roda: o orquestrador, no console do DC01 (PowerShell
-como administrador) e no lin-app01.
+`64f064a4`) levou REPROVA do revisor (16178) e NO-GO do CISO (F-9i, 16176). A
+rodada 2 (v3.1: publico `cfbf3d78`, privado `9fcf3719`) levou REPROVA do revisor
+(16189) e BLOQUEIA do CISO (F-9k, 16184). As duas tambem **nao devem ser
+rodadas**. **Este roteiro so roda depois da revisao independente e do re-gate
+CISO do v3.2.** Quem roda: o orquestrador, no console do DC01 (PowerShell como
+administrador) e no lin-app01.
 
-## O que o v3.1 faz, e so isso
+## O que o v3.2 faz, e so isso
 
 1. `certutil -setreg CA\CRLPublicationURLs` e `CA\CACertPublicationURLs`: mantem as
    entradas que existem, na ordem, e acrescenta uma entrada http cada:
@@ -20,17 +22,17 @@ como administrador) e no lin-app01.
    interrompida). Depois, `certutil -crl`.
 4. `.crl` e `.crt` em `%SystemRoot%\System32\CertSrv\CertEnroll`, e so se o vdir
    `Default Web Site/CertEnroll` ja aponta para essa pasta. Se o arquivo ja existe
-   igual, nada e escrito. Se existe diferente e nao foi criado pelo v3.1, FAIL e nada
+   igual, nada e escrito. Se existe diferente e nao foi criado pelo v3.2, FAIL e nada
    sobrescrito. Arquivo novo: criacao exclusiva; o dono so e registrado depois.
-5. Leaf de teste com o template `WebServer`, que tem de estar publicado; o v3.1 nao
+5. Leaf de teste com o template `WebServer`, que tem de estar publicado; o v3.2 nao
    publica template. A chave nasce so em memoria. O script confere CDP/AIA no
    proprio certificado, confere que a CRL servida por HTTP e a atual da CA, revoga e
    confere a CRL por HTTP com o MESMO serial.
 6. Rollback (`adcs-empresa-desfazer-v3.ps1`): volta cada um dos tres valores ao
-   original salvo, se o valor atual ainda e o que o v3.1 gravou com intencao
+   original salvo, se o valor atual ainda e o que o v3.2 gravou com intencao
    registrada. **Nao apaga arquivo nenhum.**
 
-**Fora do escopo, e o v3.1 nao toca:** AD (Configuration, templates, ACL),
+**Fora do escopo, e o v3.2 nao toca:** AD (Configuration, templates, ACL),
 publicar ou retirar template, instalar ou remover funcao, `-DeleteKey`, cache ou
 `chain\*`, `requestFiltering`, criar vdir, **remover ou mudar entrada de publicacao
 existente**.
@@ -41,7 +43,7 @@ Enroll no template `OCSPResponseSigning`. Essa decisao e dele, fora do script.
 ## O que mudou na rodada 2 (e por que pode RECUSAR no DC01)
 
 - **Escrita so na pasta canonica.** `certutil -crl` publica em TODO destino com
-  bit 1 (publicar) ou 64 (publicar delta). O v3.1 recusa antes de mutar, e de novo
+  bit 1 (publicar) ou 64 (publicar delta). O v3.2 recusa antes de mutar, e de novo
   antes de cada `-crl` e de cada copia, se alguma entrada com esses bits apontar
   para fora de `...\CertSrv\CertEnroll` (ldap, UNC, outra pasta, subpasta).
   **A CA de empresa vem de fabrica com `79:ldap:///...CDP...` e
@@ -59,6 +61,41 @@ Enroll no template `OCSPResponseSigning`. Essa decisao e dele, fora do script.
 - Desfazer: plano inteiro validado antes da 1a escrita; journal no disco antes de
   cada `-setreg`; `desfeito_utc` so depois de restart e `certutil -crl`.
 
+## O que mudou na rodada 3 (v3.2)
+
+- **Dono do `estado.json`.** Pasta E arquivo de estado precisam de dono
+  Administradores (S-1-5-32-544) ou SYSTEM. O dono e a ACL do arquivo sao
+  conferidos a CADA gravacao do estado, logo depois da troca e antes de seguir
+  (parecer F-9k 16184 item 3). Na primeira gravacao, isso acontece antes do 1o
+  `-setreg`. Com outro dono, sai `FAIL ESTADO-ACL` e o script para; o rerun para
+  na trava (`RECUSADO`). No
+  Windows, o dono de um arquivo novo vem da politica "Proprietario padrao para
+  objetos criados por membros do grupo Administradores". Nao foi medido qual
+  valor o DC01 usa. Se o `FAIL ESTADO-ACL` aparecer, pare e cole no card. A pasta
+  `C:\ProgramData\atlas-m100-f9g` so sai a mao, por decisao do H1.
+- **Arquivo final sem desvio.** A CA escreve pelo nome do arquivo no `-crl` e no
+  restart. Por isso a pasta `...\CertSrv\CertEnroll` nao pode ter NENHUMA entrada
+  reparse point (symlink ou junction, mesmo pendurada). Alem disso, cada nome
+  FINAL expandido das entradas com bit 1/64 (CRL base, CRL delta com `+` do bit
+  64, que volta quando o rollback restaura a delta, e o `.crt`) e os nomes que o
+  Publicar copia tem de estar ausentes ou ser arquivo regular: nem pasta, nem
+  link, nem hardlink (parecer F-9k 16184 item 2). Nome com variavel fora de
+  `%1 %3 %4 %8 %9` deixa o nome final ambiguo e recusa. Isso e conferido antes de
+  configurar, antes do restart, antes do `-crl` e antes de cada copia. No
+  desfazer, e conferido antes do 1o `-setreg` e antes do restart; a lista atual
+  conferida contem toda entrada original que vai voltar (o estado exige
+  gravado = original + a entrada http).
+- **Saida sem DN, caminho ou URL crua.** Vale para trava, pre-config,
+  `RECUSADO`, `FAIL` e `PASS`. Cada entrada de publicacao sai so com o tipo
+  sanitizado (`1:ldap(escreve)`). Arquivo sai pelo nome. HTTP sai pelo nome
+  esperado. Excecao do .NET sai so pelo tipo.
+- **Desfazer.** O vdir e os destinos sao validados antes de qualquer `-setreg`.
+  Com vdir ausente ou arquivo desviado, sai `RECUSADO`, sem escrita e sem
+  restart. Os tres valores sao relidos juntos e comparados com o original antes
+  do restart. A comparacao se repete depois do restart e do `-crl`, antes de
+  `desfeito_utc`. Se qualquer um diferir, sai `FAIL DESFAZ-RELIDO`, o journal
+  fica pendente e o rollback nao e declarado desfeito.
+
 ## Condicoes do CISO que o script NAO garante (o operador garante)
 
 Do parecer 16176 item 2 (GO COM CONDICOES):
@@ -71,11 +108,24 @@ Do parecer 16176 item 2 (GO COM CONDICOES):
 - **A CRL base atende os clientes existentes** com a delta desligada (nenhum
   cliente depende de Freshest CRL). NAO MEDIDO pelo script.
 
-## Passo 0 - copiar e conferir (DC01)
+## Passo 0 - pasta de trabalho restrita, copiar e conferir (DC01)
+
+A pasta de trabalho guarda os scripts e o `ca.cer` do passo 1 (este roteiro
+escreve em disco; nao e zero escrita). Ela nasce so para Administradores e
+SYSTEM, sem heranca (parecer F-9k 16184 item 1):
+
+```powershell
+New-Item -ItemType Directory C:\m100\f9g
+icacls C:\m100\f9g /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+icacls C:\m100\f9g
+```
+
+A ultima linha tem de listar so `BUILTIN\Administrators` e `NT AUTHORITY\SYSTEM`.
+Se a pasta ja existia, pare e confira a mao.
 
 Baixe `adcs-empresa-v3.ps1` e `adcs-empresa-desfazer-v3.ps1` da rama
-`lab/missao-100` de `atlas-connector-releases` (`lab/pki-adcs/`) para a mesma pasta,
-por exemplo `C:\m100\f9g`. Depois rode:
+`lab/missao-100` de `atlas-connector-releases` (`lab/pki-adcs/`) para essa pasta.
+Depois rode:
 
 ```powershell
 Get-FileHash -Algorithm SHA256 C:\m100\f9g\*.ps1
@@ -92,8 +142,11 @@ certutil -ca.cert ca.cer
 powershell -ExecutionPolicy Bypass -File .\adcs-empresa-v3.ps1 -Acao Estado -CaSha256 <pin independente, conferido com o hash acima>
 ```
 
-Este passo nao escreve nada. A saida e sanitizada: cada entrada de publicacao sai
-como `flags:tipo(escreve|so-ponteiro)`, sem caminho nem DN. Pare e cole no card se
+O script, neste passo, so le. O `certutil -ca.cert` acima grava `ca.cer` na pasta
+de trabalho restrita do passo 0. A saida do script e sanitizada: cada entrada de
+publicacao sai como `flags:tipo(escreve|so-ponteiro)`, sem caminho nem DN. No
+card, cole so tipos, flags, fase e rc (linhas `PASS`/`FAIL`/`RECUSADO` e
+`# ...`), nunca a saida bruta de `certutil`/`icacls`. Pare e cole no card se
 aparecer qualquer linha `# trava (informativo):` ou `# pre-config (informativo):`,
 ou qualquer entrada `ldap(escreve)`, `unc(escreve)`, `local-outra-pasta(escreve)`
 ou `outro(escreve)`.
@@ -148,7 +201,7 @@ bash sonda-pki.sh --ca adcs --raiz raiz.pem --leaf leaf.pem --esperado revoked -
 powershell -ExecutionPolicy Bypass -File .\adcs-empresa-desfazer-v3.ps1 -CaSha256 <pin>
 ```
 
-O rollback restaura so o que o v3.1 mudou com intencao registrada. Se qualquer valor
+O rollback restaura so o que o v3.2 mudou com intencao registrada. Se qualquer valor
 estiver fora disso (mudado por terceiro), ele RECUSA o plano inteiro e nada escreve.
 Interrompido, o rerun termina o que falta, reinicia o CertSvc e republica a CRL antes
 de marcar `desfeito_utc`. Nenhum arquivo e apagado. O leaf revogado fica no banco da
@@ -166,6 +219,12 @@ sanitizado. Nao cole o `estado.json` inteiro.
   `New-PastaProtegida` e lida por `Get-AclLocal`, e `HttpWebRequest` do .NET
   Framework. Inclui a serializacao JSON do 5.1: o script rele o estado e recusa
   antes de mutar se a lista nao voltar plana.
+- Dono real do `estado.json` no DC01 (politica de dono padrao de Administradores):
+  se nao for Administradores/SYSTEM, o Publicar para em `ESTADO-ACL` antes de
+  mutar a CA (acima).
+- Se o `certutil -crl` real segue reparse point: o script recusa antes de chamar,
+  entao o caso nao e exercitado.
+- Hardlink na pasta CertEnroll: nao e reparse point e nao e detectado.
 - Se a CA do DC01 tem as entradas ldap com bit 1 (padrao de fabrica): se tiver, o
   Publicar recusa (acima).
 - Se o ADCS codifica o espaco do nome da CA como `%20` no CDP/AIA. Se nao

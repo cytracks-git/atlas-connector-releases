@@ -17,6 +17,10 @@
 # o rerun ve a pendencia e reinicia/republica, mesmo com os valores ja no
 # original (parecer 16176 item 5, REPROVA 16178 item 4). Falha para tudo e nao
 # marca desfeito.
+# Rodada 3 (REPROVA 16189 itens 4 e 5): vdir, pasta e arquivos finais (sem
+# reparse point) e listas de publicacao validados ANTES do 1o -setreg; os tres
+# valores relidos juntos e iguais ao original antes do restart e de novo antes
+# de desfeito_utc.
 # Arquivos .crl/.crt: o rollback minimo NAO apaga arquivo nenhum (parecer
 # 16176 item 5, REPROVA 16178 item 5): nenhum caminho vindo do estado.json e
 # usado para escrita. Os nomes sao os que a propria CA publica pela entrada
@@ -53,6 +57,20 @@ function Invoke-Desfazer([string]$CaShaEsperado) {
     throw (Get-Recusa "plano com $($ruins.Count) valor(es) fora do v3; NADA escrito (conferir a mao)")
   }
   $restaurar = @($plano | Where-Object { $_.acao -ceq "restaurar" })
+  # Antes de QUALQUER -setreg (REPROVA 16189 item 4; F-9k 16184 item 4): vdir
+  # canonico, pasta sem reparse point, listas atuais com escrita so na pasta
+  # canonica e cada nome FINAL (base, delta com '+', .crt) ausente ou arquivo
+  # regular. Isso cobre tambem os destinos ORIGINAIS que vao voltar:
+  # Test-EstadoCompleto exige gravado = alvo(original), que contem o original
+  # inteiro, e o plano so restaura se atual = gravado ou atual = original;
+  # entao toda entrada original (inclusive o bit 64 da delta restaurada) esta
+  # na lista atual conferida aqui. Divergiu: RECUSADO, nada escrito, nada
+  # reiniciado.
+  $dest = @(Test-DestinosAgora)
+  if ($dest.Count -gt 0) {
+    foreach ($x in $dest) { Say ("RECUSADO   DESTINOS       " + $x) }
+    throw (Get-Recusa "destinos nao conferem antes de restaurar: $($dest.Count) divergencia(s); NADA escrito, CertSvc NAO reiniciado")
+  }
   if ($restaurar.Count -gt 0) {
     # Journal ANTES da primeira escrita: vai para o disco no Save-Estado da
     # situacao "restaurando", que precede cada -setreg.
@@ -69,12 +87,20 @@ function Invoke-Desfazer([string]$CaShaEsperado) {
     if ($r.Rc -ne 0 -or -not (Test-ListaIgual $lido @($p.original))) { Write-Linha FAIL "DESFAZ-$($p.nome)" ("certutil -setreg rc=$($r.Rc); relido difere do original: parado, desfazer pendente"); return }
     Write-Linha PASS "DESFAZ-$($p.nome)" ("original restaurado e relido: " + @($lido).Count + " item(ns)")
   }
+  # Os TRES relidos juntos antes do restart (REPROVA 16189 item 5): cada
+  # -setreg so rele o proprio valor; um terceiro pode ter mexido em outro.
+  $dif = @(Test-NoOriginal $est (Get-CaInfo))
+  if ($dif.Count -gt 0) { foreach ($x in $dif) { Write-Linha FAIL "DESFAZ-RELIDO" ($x + ": CertSvc NAO reiniciado, desfazer pendente") }; return }
   $pendente = $est.restartPendente -or ($null -ne $est.desfazer -and $est.desfazer.pendente)
   if ($pendente) {
+    if (-not (Assert-DestinosAgora "CERTSVC" "reiniciar o CertSvc")) { return }
     if (-not (Restart-Ca $est)) { return }
     if (-not (Publish-Crl $est $f.Ca)) { return }
     $est.restartPendente = $false
   } else { Write-Linha PASS "CERTSVC" "nada restaurado e nenhuma pendencia registrada: CertSvc NAO reiniciado" }
+  # E de novo depois do restart e do -crl, antes de declarar desfeito.
+  $dif = @(Test-NoOriginal $est (Get-CaInfo))
+  if ($dif.Count -gt 0) { foreach ($x in $dif) { Write-Linha FAIL "DESFAZ-RELIDO" ($x + " depois do restart: desfazer pendente, NAO desfeito") }; return }
   foreach ($a in @($est.arquivos | Where-Object { $_ })) { Say ("# arquivo mantido (o rollback minimo nao apaga arquivo): " + $a.chave) }
   # Todos no original, CertSvc e CRL confirmados: nenhum valor e mais "nosso".
   # Se um terceiro regravar o valor do v3 depois disto, o plano o ve alheio.
@@ -97,7 +123,7 @@ if ((Get-Service -Name CertSvc -ErrorAction SilentlyContinue).Status -ne "Runnin
 $recusado = $false
 try { Invoke-Desfazer $script:CaShaDesfazer } catch {
   if ($_.Exception.Message -like "RECUSADO:*") { Say $_.Exception.Message; $recusado = $true }
-  else { Write-Linha FAIL "EXCECAO" ($_.Exception.Message + " (linha " + $_.InvocationInfo.ScriptLineNumber + ")") }
+  else { Write-Linha FAIL "EXCECAO" ((Format-Excecao $_) + " (linha " + $_.InvocationInfo.ScriptLineNumber + ")") }
 }
 Say ("# fim adcs-empresa-desfazer-v3 falhas=" + $script:Falhas + " recusado=" + $recusado)
 if ($recusado) { exit 2 }
