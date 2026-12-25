@@ -35,7 +35,7 @@ function Linha($Id, [byte[]]$Der, $Disp) { Obj @{ RequestId = "$Id"; Serial = (G
 function Reset {
   Get-ChildItem -Force $env:ProgramData, $CE | Remove-Item -Recurse -Force
   $script:W = @{ Mut = @(); Modelos = @("User", "WebServer"); Configs = @(); Cdp = $cdp0 + $cdpF; Aia = $aia0 + $aiaF; Delta = 0; Acl = (Acl); Modelo = (Modelo); Chave = (Chave)
-    Pronto = @(); Resp = "resp"; Db = @((Linha 7 (Ler "f9g.der") 21)); FalhaSetreg = $false; Terceiro = $null; ExtLeaf = "ocsp.ext"; AclEm = ""; Ler = $null; Apagar = $null; Presenca = $null; NoHttp = $null }
+    Pronto = @(); Resp = "resp"; Db = @((Linha 7 (Ler "f9g.der") 21)); FalhaSetreg = $false; Terceiro = $null; ExtLeaf = "ocsp.ext"; AclEm = ""; Ler = $null; Apagar = $null; Presenca = $null; NoHttp = $null; ForaDoBanco = $false }
   [void](New-Item -ItemType Directory (Split-Path $script:ArqF9g))
   $v = { param($nome, $tipo, $o, $g) Obj @{ nome = $nome; tipo = $tipo; original = [string[]]$o; gravado = [string[]]$g; situacao = "gravado" } }
   Obj @{ versao = "f9g-v3.2"; ca_sha256 = $pin; restartPendente = $false; publicado_utc = "2026-12-25T00:00:00Z"; desfazer = $null
@@ -73,7 +73,7 @@ function Get-ModeloOcsp { $W.Modelo }
 function Get-ResponderPronto { $W.Pronto }
 function Get-ConfigsOcsp { $W.Configs }
 function New-ConfigOcsp($Ca, [byte[]]$CaDer, [string]$Url) {
-  $W.Mut += "config+"; $der = Ler "$($W.Resp).der"; $W.Db += Linha 20 $der 20
+  $W.Mut += "config+"; $der = Ler "$($W.Resp).der"; if (-not $W.ForaDoBanco) { $W.Db += Linha 20 $der 20 }
   $W.Configs += Obj @{ Id = $script:OcspId; CaSha = (Get-Sha256Hex $CaDer); Erro = 0; Cert = $der; Flags = $script:OcspFlags; Modelo = "OCSPResponseSigning"; Crls = @($Url) }
 }
 function Remove-ConfigOcsp($Id) { $W.Mut += "config-"; $W.Configs = @($W.Configs | Where-Object { $_.Id -ne $Id }) }
@@ -130,7 +130,7 @@ $x = Modelo; $x.Regras = @($x.Regras | Where-Object { $_.Objeto -ne $enroll }); 
 $x = Modelo; $x.FlagsChave = 16; Confere "modelo com chave exportavel recusa" (Test-Modelo $x)
 Confere "chave boa / exportavel / legivel por outro" (@(Test-ChaveOcsp (Chave)).Count -eq 0 -and (Test-ChaveOcsp (Chave $true)) -and (Test-ChaveOcsp (Chave $false @("S-1-5-32-545"))))
 $servico = { param($Tipo, $Mascara) $k = Chave; $k.Regras[2].Tipo = $Tipo; $k.Regras[2].Mascara = [long]$Mascara; $k }
-foreach ($c in @(@("sem ACE nenhuma", (Chave $false @()), "acesso efetivo"), @("sem ACE do servico", (Chave $false @("S-1-5-18", "S-1-5-32-544")), "acesso efetivo"), @("DACL ausente", (Com (Chave) "AclLida" $false), "mensuravel"),
+foreach ($c in @(@("tambem legivel por Usuarios", (Chave $false @("S-1-5-32-544", "S-1-5-18", $ocspSid, "S-1-5-32-545")), "alem do servico"), @("sem ACE nenhuma", (Chave $false @()), "acesso efetivo"), @("sem ACE do servico", (Chave $false @("S-1-5-18", "S-1-5-32-544")), "acesso efetivo"), @("DACL ausente", (Com (Chave) "AclLida" $false), "mensuravel"),
     @("Deny ao servico", (& $servico "AccessDenied" 0x120089), "Allow simples"), @("servico so com READ_CONTROL", (& $servico "AccessAllowed" 0x20000), "acesso efetivo"), @("SID do servico inativo", (Com (Chave) "SidAtivo" $false), "acesso efetivo"),
     @("outro provedor", (Com (Chave) "Provedor" "KSP de terceiro"), "provedor"), @("chave de usuario", (Com (Chave) "Maquina" $false), "fora da maquina"), @("exportacao nao lida", (Com (Chave) "Exportavel" $null), "exportavel"))) {
   Confere "custodia recusa: $($c[0])" ((@(Test-ChaveOcsp $c[1]) -join "|") -match $c[2]) (Test-ChaveOcsp $c[1])
@@ -202,12 +202,13 @@ Reset; Ate "Configurar"; $W.Apagar = { throw "provedor recusou" }; Caso "exclusa
 Reset; Ate "Configurar"; $W.Apagar = { $true }; Caso "exclusao diz sim e a chave fica: FAIL" "Desfazer" 1 "ainda presente" -Mutou; Parado "idem, chave que fica" "-revoke,chave-"
 $W.Apagar = $null; Caso "na volta seguinte apaga de novo e termina" "Desfazer" 0 "DESFEITO" -Mutou; Confere "com nova exclusao" ((Mut) -ceq "chave-,cert-,config-,restart-ocsp,-SetCATemplates,-crl") (Mut)
 Reset; Ate "Configurar"; $W.Vez = 0; $W.Presenca = { if (++$W.Vez -eq 1) { "presente" } else { throw "provedor fora" } }; Caso "ausencia inconclusiva para em 3" "Desfazer" 3 "nao confirmada" -Mutou; Parado "idem, ausencia inconclusiva" "-revoke,chave-"
-$W.Presenca = $null; $W.Configs[0].Cert = $null; Caso "exclusao ja confirmada: so falta a ausencia, termina" "Desfazer" 0 "DESFEITO" -Mutou; Confere "sem apagar de novo" ((Mut) -ceq "cert-,config-,restart-ocsp,-SetCATemplates,-crl") (Mut)
+$W.Presenca = $null; foreach ($x in $W.Configs) { $x.Cert = $null }; Caso "exclusao ja confirmada: so falta a ausencia, termina" "Desfazer" 0 "DESFEITO" -Mutou; Confere "sem apagar de novo" ((Mut) -ceq "cert-,config-,restart-ocsp,-SetCATemplates,-crl") (Mut)
 Reset; Ate "Configurar"; $W.Presenca = { "ausente" }; Caso "provedor que nao ve a chave antes: para em 3" "Desfazer" 3 "nao confirmada no provedor" -Mutou; Parado "nada revogado" ""
 Reset; Ate "Configurar"; $W.Ler = { $W.Chave; throw "outra copia ilegivel" }; Caso "leitura parcial nao conta" "Desfazer" 3 "nao localizada" -Mutou
 $W.Ler = { $W.Chave; Com (Chave) "Nome" "te-outra" }; Caso "copias com chaves diferentes nao contam" "Desfazer" 3 "nao localizada" -Mutou; Parado "nada revogado com leitura ambigua" ""
 foreach ($c in @(@("sem ACE", { Chave $false @() }, "acesso efetivo"), @("de outro certificado", { Chave -De "eku" }, "sem vinculo"), @("sem identificador no provedor", { Com (Chave) "Arquivo" $null }, "difere"))) { Reset; Ate "Publicar"; $W.Chave = & $c[1]; Caso "Configurar com chave $($c[0]) para" "Configurar" 1 $c[2] -Mutou }
 Reset; $W.Db += Linha 19 (Ler "resp.der") 20; Ate "Publicar"; Caso "delegado que ja existia nao e adotado" "Configurar" 1 "neste ciclo" -Mutou; Caso "e o desfazer nao presume autoria" "Desfazer" 2 "nao e o vinculado"
+Reset; Ate "Publicar"; $W.ForaDoBanco = $true; Caso "delegado que a CA nao tem no banco nao e adotado" "Configurar" 1 "neste ciclo" -Mutou
 Reset; Ate "Publicar"; $W.Resp = "falso"; $W.Chave = Chave -De "falso"; Caso "delegado de CA impostora para" "Configurar" 1 "assinatura" -Mutou
 Reset; Ate "Configurar"; (Get-Content -Raw $script:ArqEstado) -replace '"delegados": \[\]', '"delegados": ["x"]' | Set-Content $script:ArqEstado; Caso "lista de delegados ilegivel recusa" "Desfazer" 2 "delegados anteriores"
 $trocas = @(@("chave exportavel", { $W.Chave = Chave $true }, "export"), @("chave sem ACE", { $W.Chave = Chave $false @() }, "acesso efetivo"), @("chave nao lida", { $W.Chave = $null }, "nao medida"), @("outra chave no mesmo certificado", { $W.Chave = Com (Chave) "Nome" "te-outra" }, "difere"),
@@ -224,6 +225,7 @@ foreach ($c in $trocas[3, 4, 5, 6]) { Reset; Ate "Configurar"; & $c[1]; Caso "de
 Reset; Ate "Aia"; $W.Terceiro = { param($v) if ($v -eq "-setreg") { $W.Configs[0].Cert = Ler "eku.der" } }; Caso "certificado trocado durante a volta do AIA: para" "Desfazer" 1 "nada removido" -Mutou; Parado "so o AIA voltou" "-setreg,restart-ca"
 Reset; Ate "Configurar"; $W.Terceiro = { param($v) if ($v -eq "-revoke") { $W.Configs[0].Cert = Ler "eku.der" } }; Caso "certificado trocado depois da chave: configuracao fica" "Desfazer" 1 "nada removido" -Mutou; Parado "sem config-" "-revoke,chave-,cert-"
 Reset; Ate "Publicar"; $W.Chave = $null; [void](Rodar "Configurar"); $W.Chave = Chave $true; Caso "chave lida so depois, publica do certificado do diario: desfaz mesmo exportavel" "Desfazer" 0 "DESFEITO" -Mutou
+Reset; Ate "Publicar"; $W.Chave = $null; [void](Rodar "Configurar"); $W.Chave = Chave -De "eku"; Caso "chave alheia lida depois nao entra no diario" "Desfazer" 1 "sem vinculo" -Mutou; $W.Chave = Chave; Caso "e a chave certa ainda desfaz" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Configurar"; $W.Db += Linha 41 (Ler "eku.der") 20; Caso "outro delegado vivo do ciclo conta como alheio" "Desfazer" 1 "FOLHAS" -Mutou
 Reset; $W.Db += Linha 18 (Ler "eku.der") 20; Ate "Configurar"; Caso "delegado anterior ao ciclo nao trava a volta" "Desfazer" 0 "DESFEITO" -Mutou; Confere "nem e revogado" ($W.Db[1].Disposicao -eq 20)
 Confere "saida sem caminho, DN ou URL" ($script:Vaza.Count -eq 0) ($script:Vaza -join " | ")

@@ -19,5 +19,5 @@ f757a8d8d7f685a039237ec6e210f75fbc03328ecd00afd5a1400101ae183acf  lab/pki-adcs/a
 7befd4a8f189406ab29bc5d34bdc188db0fc144c9d728f0245d50bfa2d142c83  lab/pki-adcs/sonda-ocsp-direta.sh
 930fd5be8c3d4459b0c3200081ad28a6c84c4ff5b89651f12eca04916f74ad38  lab/pki-adcs/sonda-pki.sh
 c742705494c143472e1f92d4bd490f73897f9417a4c7bf7d95ed67dbb79f2841  lab/pki-adcs/sondar-adcs-v1.ps1
-e25f4b978ac8d555ddfa924bcacf315cba2805db4583c6c6a0e982cbcdc5fb4d  lab/pki-adcs/testar-ocsp-v1.ps1
+75c1eef50cd452a2d2e4f6abf0cd3abc6b9c6b7f284365e0b21a310d5e1f59da  lab/pki-adcs/testar-ocsp-v1.ps1
 51012855ce2f246021f4776f55e1a5aeec425a1382fa23d5b9ec756ee4ee3a5d  lab/pki-adcs/testar-ocsp-v1.sh
