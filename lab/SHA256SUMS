@@ -11,13 +11,13 @@ eebd309f3a0d7d41512c05b901d74b6db9a4e8dd6e81f40d7312b02662085f1f  lab/custodia-s
 68ef2624acbb9545e998fc6a4646f0d94c78642761530c6ccc71696a963b1535  lab/custodia-skytap/openbao/prova.sh
 333db1a500994d48d8380f05632bf2b1e19650425d2cb9a974b1747194d754b7  lab/custodia-skytap/tls/tls-lab.sh
 52da80e87ad46428d780d28a67cfe800c8fb081ca4cf07f490710c5afcc4631f  lab/pki-adcs/APLICAR-F9G.md
-44b84aebf27494def9f97b228b95e9bf781808631a5e63ae41c95bfe4b98b658  lab/pki-adcs/APLICAR-OCSP.md
+34383d1b421c120940df5016187237ac07925c972e12b839f677d7fbc0d9d983  lab/pki-adcs/APLICAR-OCSP.md
 b7935996e46d12e2bc4a45200703af5b1e543fa18e6312ed5549a08e2d6bb99c  lab/pki-adcs/adcs-empresa-desfazer-v3.ps1
 8856bd01a9a830334e697b97e458bddb5d0a3f953f6d72951a334791b0db71bf  lab/pki-adcs/adcs-empresa-v3.ps1
-2774a0f5f1ac81c2ae3fbb44a7645376762f5f28f39043266431c4b4bc985a78  lab/pki-adcs/adcs-ocsp-desfazer-v1.ps1
+e947db0e799d5eeec165003ce7c1113b0faeb305dc9337c2fae27a40fe3ac23c  lab/pki-adcs/adcs-ocsp-desfazer-v1.ps1
 57db490f180a368b278d049a6e02af71352e614ec700ef5553fcbfc9b52edf4e  lab/pki-adcs/adcs-ocsp-v1.ps1
 4eb7229e3c18c6869b4d11498ed24253344061e4b660ba3026ffed1a79d6b560  lab/pki-adcs/sonda-ocsp-direta.sh
 930fd5be8c3d4459b0c3200081ad28a6c84c4ff5b89651f12eca04916f74ad38  lab/pki-adcs/sonda-pki.sh
 c742705494c143472e1f92d4bd490f73897f9417a4c7bf7d95ed67dbb79f2841  lab/pki-adcs/sondar-adcs-v1.ps1
-7fc5fee2a44a7a1b288204332ec38b9ab72bce2efec09271298ba7ad634e5816  lab/pki-adcs/testar-ocsp-v1.ps1
-b79224595b89ad7e957ed6f0a1e9e0375b452e785e6da746d6a6c4614b33c970  lab/pki-adcs/testar-ocsp-v1.sh
+7cab5ec23e66a32cfa4faaa919f29307bb1a573f05469a34196cc30824732000  lab/pki-adcs/testar-ocsp-v1.ps1
+e56085db35b2df89cc93fafab6bc8b422500431959d9eb0d03009f6de7585f5e  lab/pki-adcs/testar-ocsp-v1.sh

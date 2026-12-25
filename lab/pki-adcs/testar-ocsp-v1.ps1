@@ -158,6 +158,8 @@ Reset; Ate "Configurar"; $script:OcspProva = Prova; $W.FalhaSetreg = $true; Caso
 $W.FalhaSetreg = $false; Caso "parcial nao repete" "Aia" 2 "fase"; Caso "parcial desfaz" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Publicar"; $W.Resp = "eku"; Caso "delegado com EKU extra para" "Configurar" 1 "EKU" -Mutou; Caso "e desfaz" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Publicar"; $W.Chave = $null; Caso "chave nao lida bloqueia em 3" "Configurar" 3 "NAO_MEDIDO CHAVE" -Mutou; $script:OcspProva = Prova; Caso "e nao avanca" "Aia" 2 "fase"
+Reset; Ate "Aia"; $W.Chave = $null; Caso "desfazer sem achar a chave para em 3" "Desfazer" 3 "NAO_MEDIDO CHAVE" -Mutou; Confere "so o AIA voltou: nada revogado nem removido, fase aberta" (($W.Mut -join ",") -ceq "-setreg,restart-ca" -and @($W.Configs).Count -eq 1 -and $W.Modelos.Count -eq 3 -and (Read-Estado).fase -ceq "desfazendo") "fase=$((Read-Estado).fase) mut=$($W.Mut -join ",")"
+Caso "segunda volta para igual, sem recusar" "Desfazer" 3 "NAO_MEDIDO CHAVE" -Mutou; $W.Chave = Chave; Caso "chave achada: desfazer termina" "Desfazer" 0 "DESFEITO" -Mutou; Confere "e na ordem" (($W.Mut -join ",") -ceq "restart-ca,-revoke,chave-,config-,restart-ocsp,-SetCATemplates,-crl") ($W.Mut -join ",")
 Reset; Ate "Configurar"; $script:OcspProva = Prova; $W.Terceiro = { throw "queda" }; Caso "queda entre a escrita e a releitura para" "Aia" 1 "EXCECAO" -Mutou; $W.Terceiro = $null; Caso "e o diario deixa desfazer" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Configurar"; $script:OcspProva = Prova; $W.Terceiro = { $W.Modelos += "Outro" }; Caso "terceiro durante o passo: nao conclui" "Aia" 1 "terceiro" -Mutou
 Reset; Ate "Aia"; $W.ExtLeaf = "f9g.ext"; Caso "folha sem a URI OCSP para" "EmitirTeste" 1 "URI OCSP" -Mutou
@@ -168,6 +170,6 @@ Confere "AIA voltou primeiro e o responder segue" (($W.Aia -join "|") -ceq (($ai
 $W.Db[-1].Disposicao = 21; Caso "folha tratada: desfazer termina" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Aia"; $W.Aia += "2:C:\x\%3.crt"; Caso "AIA de terceiro: desfazer nao sobrescreve" "Desfazer" 2 "terceiro"
 Reset; Ate "Configurar"; $W.Configs[0].CaSha = "outra"; Caso "config trocada: desfazer nao apaga" "Desfazer" 2 "terceiro"
-Reset; Ate "Aia"; $W.Terceiro = { param($v) if ($v -eq "-SetCATemplates") { $W.Aia += "2:C:\x\%3.crt" } }; Caso "terceiro no meio da volta: nao declara desfeito" "Desfazer" 1 "FAIL" -Mutou
+Reset; Ate "Aia"; $W.Terceiro = { param($v) if ($v -eq "-SetCATemplates") { $W.Aia += "2:C:\x\%3.crt" } }; Caso "terceiro no meio da volta: nao declara desfeito" "Desfazer" 1 "FAIL" -Mutou; $W.Terceiro = $null; $W.Aia = $aia0 + $aiaF; Caso "chave ja apagada: a volta retoma e termina" "Desfazer" 0 "DESFEITO" -Mutou
 Confere "saida sem caminho, DN ou URL" ($script:Vaza.Count -eq 0) ($script:Vaza -join " | ")
 "# testes=$n falhas=$falhou"; if ($falhou) { exit 1 }

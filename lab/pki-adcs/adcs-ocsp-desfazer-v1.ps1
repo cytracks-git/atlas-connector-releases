@@ -56,15 +56,14 @@ function Invoke-OcspDesfazer {
     elseif ($delegado -or @((Get-LeafUrls $der).Ocsp) -ccontains $script:OcspUri) { $alheios += $s }
   }
   if ($alheios.Count -gt 0) { Write-Linha FAIL "FOLHAS" "$($alheios.Count) certificado(s) vivo(s) dependem do responder, que segue no ar: $($alheios -join ' ')"; return }
+  # 3. Chave do delegado (ocsp-nocheck: so revogar nao basta). Sem acha-la, nada mais muda.
+  $chave = $null -ne $est.ocsp -and -not $est.ocsp.apagada
+  if ($chave -and $null -eq (Invoke-ChaveOcsp $est.ocsp.thumb)) { Write-Linha NAO_MEDIDO "CHAVE" "chave do delegado nao localizada: parado, configuracao do responder mantida"; return }
   foreach ($c in $nossos) { if (-not (Revoke-Serial $ca $c.Serial $c.Motivo)) { return } }
-  # 3. Chave do delegado (tem ocsp-nocheck: so revogar nao basta), depois a configuracao.
-  if ($null -ne $est.ocsp -and -not $est.ocsp.apagada) {
-    if ($null -eq (Invoke-ChaveOcsp $est.ocsp.thumb)) { Write-Linha NAO_MEDIDO "CHAVE" "chave do delegado nao localizada: conferir a mao" }
-    else {
-      Invoke-ChaveOcsp $est.ocsp.thumb $true
-      if ($null -ne (Invoke-ChaveOcsp $est.ocsp.thumb)) { Write-Linha FAIL "CHAVE" "chave do delegado ainda presente"; return }
-      $est.ocsp.apagada = $true; Save-Fase $est; Write-Linha PASS "CHAVE" "chave do delegado apagada"
-    }
+  if ($chave) {
+    Invoke-ChaveOcsp $est.ocsp.thumb $true
+    if ($null -ne (Invoke-ChaveOcsp $est.ocsp.thumb)) { Write-Linha FAIL "CHAVE" "chave do delegado ainda presente"; return }
+    $est.ocsp.apagada = $true; Save-Fase $est; Write-Linha PASS "CHAVE" "chave do delegado apagada"
   }
   if ($p.Volta -ccontains "ConfigOcsp") {
     if (-not (Set-Recurso $est "ConfigOcsp" "original" { Remove-ConfigOcsp $script:OcspId; 0 })) { return }

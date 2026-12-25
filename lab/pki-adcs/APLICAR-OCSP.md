@@ -57,7 +57,11 @@ revogacao da rc 1 com `motivo=STATUS`.
 rc 1 ou 3 no meio de um passo: **nao repita**, o script recusa. Suspenda emissoes e
 rode `.\adcs-ocsp-desfazer-v1.ps1 @p`. Ele volta o AIA primeiro. Se sair `FAIL
 FOLHAS`, ha certificado vivo que depende do responder (inclusive delegado renovado
-sozinho): o responder fica no ar; trate com o H1 e rode de novo. O Enroll do modelo
+sozinho): o responder fica no ar; trate com o H1 e rode de novo. Se sair
+`NAO_MEDIDO CHAVE` (rc 3), a chave do delegado nao foi achada: a volta para ali, sem
+revogar o delegado nem remover configuracao ou modelo. Trate com o H1; rodar de novo
+repete a parada ate a chave ser achada. Queda logo depois de apagar a chave tambem
+para ali: o script nao presume a destruicao. O Enroll do modelo
 nao e tocado. O desfazer do F-9g so roda depois deste. No card, cole so as linhas
 `PASS`/`FAIL`/`NAO_MEDIDO`/`RECUSADO` e `# fim`.
 
@@ -66,4 +70,4 @@ nao e tocado. O desfazer do F-9g so roda depois deste. No card, cole so as linha
 Tudo que depende do Windows: PowerShell 5.1, `certutil -SetCATemplates` (grava o
 modelo no objeto da CA no AD), COM `CertAdm.OCSPAdmin`, repositorio e chave CNG do
 servico OCSPSvc, ACL do modelo no AD, ICertView. Chave do delegado nao localizada
-sai `NAO_MEDIDO CHAVE` (rc 3) e bloqueia. Prova offline: `testar-ocsp-v1.sh`.
+sai `NAO_MEDIDO CHAVE` (rc 3) e bloqueia nos dois scripts. Prova offline: `testar-ocsp-v1.sh`.

@@ -66,7 +66,6 @@ pwsh -NoProfile -Command '$l=[Net.HttpListener]::new();$l.Prefixes.Add("http://*
 sleep 3
 ok "302 nao seguido" "$(sonda revoked) $(cat /tmp/s.out)" "1 FAIL HTTP 302, esperado 200 direto"
 wait
-
 echo "## bateria"
 cp /src/*.ps1 /src/sonda*.sh /tmp/alvo/ && (cd /tmp/alvo && sha256sum -- * | sed 's#  #  lab/pki-adcs/#' >/tmp/selo && mv /tmp/selo SHA256SUMS)
 cp -R "$F" /tmp/run && cd /tmp/run && PROVA="$(cat /tmp/prova)" pwsh -NoProfile -File /src/testar-ocsp-v1.ps1 -Dir /tmp/alvo -Fix /tmp/run
