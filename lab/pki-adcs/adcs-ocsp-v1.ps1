@@ -42,6 +42,7 @@ $script:OidEkuOcsp = "1.3.6.1.5.5.7.3.9"
 # SigningFlags (certadm.h): SILENT 1, AUTORENEWAL 4, ISSUER_ISCA 8, AUTODISCOVER 0x10,
 # KEYHASH 0x40, AUTOENROLLMENT 0x200. Sem USE_CACERT (2): a CA nao assina OCSP.
 $script:OcspFlags = 0x25D
+$script:OcspKsp = "Microsoft Software Key Storage Provider"   # o unico cuja exclusao Get-PresencaChave confere
 $script:Passos = @{ Publicar = @("", "publicando", "publicado"); Configurar = @("publicado", "configurando", "configurado"); Aia = @("configurado", "gravando-aia", "aia")
   EmitirTeste = @("aia", "emitindo", "emitido"); Revogar = @("emitido", "revogando", "revogado") }
 # O v3 recusa toda URL web que nao e a dele; aqui UMA entrada OCSP exata passa no AIA.
@@ -100,15 +101,30 @@ function Test-Modelo($M) {
   if (-not $tem) { "modelo: DC01 sem Enroll" }
   if ((@($M.Ekus) -join ",") -cne $script:OidEkuOcsp -or ($M.FlagsChave -band 0x10) -ne 0) { "modelo: EKU ou politica de exportacao da chave inesperada" }
 }
+function Get-PubHash($Rsa) { $p = $Rsa.ExportParameters($false); Get-Sha256Hex ([byte[]]($p.Modulus + $p.Exponent)) }
+function Get-PubDoCert($X) { Get-PubHash ([Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($X)) }
 function Test-ChaveOcsp($K) {
-  if ($K.Exportavel -or -not $K.Maquina) { "chave do delegado exportavel ou fora da maquina" }
-  if (@($K.Sids | Where-Object { @("S-1-5-18", "S-1-5-32-544", $K.SidServico) -cnotcontains $_ }).Count -gt 0) { "chave do delegado acessivel alem do servico OCSPSvc" }
+  # Custodia: so Allow, so SYSTEM, Administradores e o servico; e o servico tem de
+  # conseguir usar a chave (ACE propria com leitura e SID do servico ativo no token).
+  if ($K.Exportavel -ne $false -or $K.Maquina -ne $true) { "chave do delegado exportavel ou fora da maquina" }
+  if ($K.Provedor -cne $script:OcspKsp) { "chave do delegado em provedor inesperado" }
+  if ($K.AclLida -ne $true) { "ACL da chave do delegado nao mensuravel" }
+  if (@($K.Regras | Where-Object { $_.Tipo -cne "AccessAllowed" -or @("S-1-5-18", "S-1-5-32-544", $K.SidServico) -cnotcontains $_.Sid }).Count -gt 0) { "chave do delegado acessivel alem do servico OCSPSvc, ou com regra que nao e Allow simples" }
+  # GENERIC_READ, GENERIC_ALL ou leitura de dados (0x1).
+  if ($K.SidAtivo -ne $true -or @($K.Regras | Where-Object { $_.Sid -ceq $K.SidServico -and ([long]$_.Mascara -band 0x90000001L) -ne 0 }).Count -eq 0) { "servico OCSPSvc sem acesso efetivo a chave do delegado" }
 }
+function Test-ChaveVinculada($O, $K) {
+  # A publica do diario vem do certificado; nome, arquivo e provedor, da chave que casou com ela.
+  if ($null -eq $O.chave -or $O.chave.publica -cne $O.publica) { return "chave do delegado sem vinculo no diario" }
+  foreach ($n in @("nome", "arquivo", "provedor", "publica")) { if (-not $K.$n -or $K.$n -cne $O.chave.$n) { return "chave do delegado difere da vinculada no diario" } }
+}
+function Join-Presenca([bool]$NoProvedor, [bool]$NoDisco) { if ($NoProvedor -and $NoDisco) { "presente" } elseif ($NoProvedor -or $NoDisco) { "inconclusiva" } else { "ausente" } }
 function Test-Prova([string]$Texto, [string]$Serial, [string]$CaSha) {
-  if ($Texto -cnotmatch "^ocsp1;serial=([0-9A-F]+);estado=(good|revoked);raiz=([0-9a-f]{64});medido=(\d{1,11});this=(\d{1,11});next=(\d{1,11})$") { return "prova da lin-app01 ilegivel" }
+  if ($Texto -cnotmatch "^ocsp1;serial=([0-9A-F]+);estado=(good|revoked);raiz=([0-9a-f]{64});medido=([0-9]{1,11});this=([0-9]{1,11});next=([0-9]{1,11})\z") { return "prova da lin-app01 ilegivel" }
   $m = $Matches; $agora = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   if ((Format-Serial $m[1]) -ne $Serial -or $m[2] -cne "revoked" -or $m[3] -ne (Format-Sha $CaSha)) { return "prova nao e da folha F-9g revogada sob o pin" }
-  if ([Math]::Abs($agora - [long]$m[4]) -gt 3600 -or [long]$m[5] -gt $agora + 300 -or [long]$m[6] -le $agora) { return "prova velha ou resposta fora da validade" }
+  # thisUpdate <= medido <= agora < nextUpdate, sem folga de relogio, e medido ha ate 1 h.
+  if ([long]$m[5] -gt [long]$m[4] -or [long]$m[4] -gt $agora -or $agora - [long]$m[4] -gt 3600 -or [long]$m[6] -le $agora) { return "prova velha, futura ou resposta fora da validade" }
   ""
 }
 # --- bordas do Windows (dubles no teste offline) ---
@@ -145,22 +161,67 @@ function New-ConfigOcsp($Ca, [byte[]]$CaDer, [string]$UrlCrl) {
 }
 function Remove-ConfigOcsp([string]$Id) { $a = Get-OcspAdmin; $a.OCSPCAConfigurationCollection.DeleteCAConfiguration($Id); $a.SetConfiguration($env:COMPUTERNAME, $true) }
 function Restart-OcspSvc { Restart-Service -Name OCSPSvc -Force }
-function Invoke-ChaveOcsp([string]$Thumb, [bool]$Apagar = $false) {
-  # Procura o delegado nos repositorios do servico OCSPSvc e le (ou apaga) a chave
-  # CNG. Nao achou, ou chave nao CNG: $null, e quem chama trata como NAO_MEDIDO.
+function Get-CertsServico([string]$Thumb, [bool]$Remover = $false) {
+  # Copias do delegado nos repositorios do servico OCSPSvc. Repositorio ilegivel lanca: nao e ausencia.
   $api = Add-Type -PassThru -Namespace AtlasOcsp -Name Crypt32 -MemberDefinition '[DllImport("crypt32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CertOpenStore(IntPtr p, uint e, IntPtr h, uint f, string n);'
-  foreach ($s in @(Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Cryptography\Services\OcspSvc\SystemCertificates" -ErrorAction SilentlyContinue)) {
-    $flags = 0x54000; if (-not $Apagar) { $flags = 0x5C000 }   # SERVICES | OPEN_EXISTING [| READONLY]
-    $h = $api::CertOpenStore([IntPtr]10, 0, [IntPtr]::Zero, $flags, "OcspSvc\" + $s.PSChildName); if ($h -eq [IntPtr]::Zero) { continue }
+  foreach ($s in @(Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Cryptography\Services\OcspSvc\SystemCertificates" -ErrorAction Stop)) {
+    $flags = 0x54000; if (-not $Remover) { $flags = 0x5C000 }   # SERVICES | OPEN_EXISTING [| READONLY]
+    $h = $api::CertOpenStore([IntPtr]10, 0, [IntPtr]::Zero, $flags, "OcspSvc\" + $s.PSChildName); if ($h -eq [IntPtr]::Zero) { throw "repositorio do servico OCSPSvc ilegivel" }
     $st = New-Object Security.Cryptography.X509Certificates.X509Store($h)
-    foreach ($c in @($st.Certificates | Where-Object { $_.Thumbprint -eq $Thumb })) {
-      $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c); if ($rsa -isnot [Security.Cryptography.RSACng]) { continue }
-      if ($Apagar) { $rsa.Key.Delete(); $st.Remove($c); return }
-      $sd = New-Object Security.AccessControl.RawSecurityDescriptor($rsa.Key.GetProperty("Security Descr", [Enum]::ToObject([Security.Cryptography.CngPropertyOptions], 4)).GetValue(), 0)
-      return (New-Object PSObject -Property @{ Exportavel = ($rsa.Key.ExportPolicy -ne [Security.Cryptography.CngExportPolicies]::None); Maquina = $rsa.Key.IsMachineKey; Sids = @($sd.DiscretionaryAcl | ForEach-Object { $_.SecurityIdentifier.Value })
-          SidServico = (New-Object Security.Principal.NTAccount("NT SERVICE\OCSPSvc")).Translate([Security.Principal.SecurityIdentifier]).Value })
-    }
+    foreach ($c in @($st.Certificates | Where-Object { $_.Thumbprint -eq $Thumb })) { if ($Remover) { $st.Remove($c) } else { $c } }
   }
+}
+function Remove-CertServico([string]$Thumb) { Get-CertsServico $Thumb $true; if (@(Get-CertsServico $Thumb).Count -gt 0) { throw "certificado do delegado ainda no repositorio do servico" } }
+function Get-ChaveOcsp([string]$Thumb) {
+  # Chave CNG de cada copia: identificador no provedor, publica, politica e DACL.
+  foreach ($c in @(Get-CertsServico $Thumb)) {
+    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c); if ($rsa -isnot [Security.Cryptography.RSACng]) { throw "chave do delegado ausente ou nao CNG" }
+    $k = $rsa.Key; $sd = New-Object Security.AccessControl.RawSecurityDescriptor($k.GetProperty("Security Descr", [Enum]::ToObject([Security.Cryptography.CngPropertyOptions], 4)).GetValue(), 0)
+    $regras = foreach ($r in $sd.DiscretionaryAcl) {
+      $tipo = "$($r.AceType)"; if (($r.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { $tipo = "InheritOnly" }
+      New-Object PSObject -Property @{ Sid = "$($r.SecurityIdentifier)"; Tipo = $tipo; Mascara = [long]$r.AccessMask }
+    }
+    # Sem DACL (ausente ou NULL) o acesso e livre: AclLida falso, nunca "sem regras". ServiceSidType: 1 unrestricted, 3 restricted.
+    New-Object PSObject -Property @{ Nome = $k.KeyName; Arquivo = $k.UniqueName; Provedor = $k.Provider.Provider; Publica = (Get-PubHash $rsa); Exportavel = ($k.ExportPolicy -ne [Security.Cryptography.CngExportPolicies]::None); Maquina = $k.IsMachineKey
+      AclLida = ($null -ne $sd.DiscretionaryAcl); Regras = @($regras); SidServico = (New-Object Security.Principal.NTAccount("NT SERVICE\OCSPSvc")).Translate([Security.Principal.SecurityIdentifier]).Value
+      SidAtivo = (@(1, 3) -contains (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\OCSPSvc").ServiceSidType) }
+  }
+}
+function Get-PresencaChave($Id) {
+  # Pelo identificador persistente, nunca pelo certificado: o provedor e a pasta de chaves
+  # de maquina dele tem de concordar. Exists so da falso em "nao existe"; outro erro lanca.
+  if ($Id.provedor -cne $script:OcspKsp) { return "inconclusiva" }
+  $prov = [Security.Cryptography.CngKey]::Exists($Id.nome, (New-Object Security.Cryptography.CngProvider($Id.provedor)), [Security.Cryptography.CngKeyOpenOptions]"MachineKey, Silent")
+  Join-Presenca $prov (@(Get-ChildItem -Force -LiteralPath (Join-Path $env:ProgramData "Microsoft\Crypto\Keys") -ErrorAction Stop | Where-Object { $_.Name -eq $Id.arquivo }).Count -gt 0)
+}
+function Remove-ChaveOcsp($Id) {
+  # Confere a publica na MESMA chave aberta que apaga. Delete lanca se o provedor recusar.
+  $k = [Security.Cryptography.CngKey]::Open($Id.nome, (New-Object Security.Cryptography.CngProvider($Id.provedor)), [Security.Cryptography.CngKeyOpenOptions]"MachineKey, Silent")
+  $rsa = New-Object Security.Cryptography.RSACng($k); try { $pub = Get-PubHash $rsa } finally { $rsa.Dispose() }
+  if ($k.UniqueName -cne $Id.arquivo -or $pub -cne $Id.publica) { $k.Dispose(); return $false }
+  $k.Delete(); $true
+}
+function Get-CertsVivos([string]$Config) {
+  # Banco da CA (ICertView): DER de todo certificado emitido, nao revogado e nao
+  # vencido (1 dia de folga: o fuso do banco nao foi medido).
+  $v = New-Object -ComObject CertificateAuthority.View; $v.OpenConnection($Config); $v.SetResultColumnCount(1)
+  $v.SetResultColumn($v.GetColumnIndex(0, "RawCertificate"))
+  $v.SetRestriction($v.GetColumnIndex(0, "Request.Disposition"), 1, 0, $script:DispEmitido)   # CVR_SEEK_EQ
+  $v.SetRestriction($v.GetColumnIndex(0, "NotAfter"), 8, 0, (Get-Date).AddDays(-1))           # CVR_SEEK_GE
+  $linhas = $v.OpenView()
+  while ($linhas.Next() -ne -1) {
+    $c = $linhas.EnumCertViewColumn()
+    while ($c.Next() -ne -1) { , [Convert]::FromBase64String(("" + $c.GetValue(1)) -replace "\s", "") }   # CV_OUT_BASE64
+  }
+}
+# --- leitura da chave: erro ou copia ambigua vira $null, e quem chama para ---
+function Invoke-NaChave([scriptblock]$Corpo) { try { $r = @(& $Corpo) } catch { Say "# chave: $(Format-Excecao $_)"; return }; $r }
+function Get-ChaveLida([string]$Thumb) { $k = @(Invoke-NaChave { Get-ChaveOcsp $Thumb } | Where-Object { $_ }); if (@($k | ForEach-Object { $_.Nome } | Sort-Object -Unique).Count -eq 1) { $k[0] } }
+function Get-DelegadosVivos([string]$Config) { foreach ($der in @(Get-CertsVivos $Config)) { if (@(Get-Ekus (New-X509 $der)) -ccontains $script:OidEkuOcsp) { Get-Sha256Hex $der } } }
+function Set-VinculoChave($Est, $K) {
+  # So entra no diario a chave cuja publica e a do certificado ja vinculado.
+  if ($null -eq $K -or $null -ne $Est.ocsp.chave -or $K.Publica -cne $Est.ocsp.publica) { return }
+  $Est.ocsp.chave = New-Object PSObject -Property @{ nome = $K.Nome; arquivo = $K.Arquivo; provedor = $K.Provedor; publica = $K.Publica }; Save-Fase $Est
 }
 # --- estado, diario e contexto ---
 function Save-Fase($Est, [string]$Fase) {
@@ -181,6 +242,7 @@ function Get-AlvoOcsp([string]$Nome, [string[]]$Original) {
 function Test-EstadoOcsp($Est) {
   if ((@($Est.valores | ForEach-Object { $_.nome }) -join ",") -cne "CATemplates,ConfigOcsp,CACertPublicationURLs") { return "estado.json: recursos inesperados" }
   foreach ($v in @($Est.valores)) { if (-not (Test-ListaIgual @($v.gravado) (Get-AlvoOcsp $v.nome @($v.original)))) { "estado.json: $($v.nome) gravado difere do alvo recalculado" } }
+  if ($null -eq $Est.delegados -or @($Est.delegados | Where-Object { $_ -cnotmatch "^([0-9A-F]{2}:){31}[0-9A-F]{2}$" }).Count -gt 0) { "estado.json: lista de delegados anteriores ilegivel" }
 }
 function Test-Recursos($Est, $Ca) {
   if ($null -eq $Est) {
@@ -200,6 +262,21 @@ function Test-ConfigNossa($Ca, [byte[]]$CaDer) {
   if ($c.Count -ne 1 -or $c[0].Id -cne $script:OcspId -or $c[0].CaSha -ne (Get-Sha256Hex $CaDer) -or $c[0].Flags -ne $script:OcspFlags -or $c[0].Modelo -cne $script:OcspModelo -or
     (@($c[0].Crls) -join "|") -cne (Get-UrlPublicada (Get-NomesPublicados $Ca).Crl)) { "configuracao do responder alterada por terceiro" }
 }
+function Test-ConfigVinculada($Est, $Ca, [byte[]]$CaDer) {
+  # A configuracao e nossa E o certificado dela e o do diario: sem vinculo nao se presume
+  # autoria. So depois de excluida a chave o responder pode ficar sem certificado.
+  Test-ConfigNossa $Ca $CaDer; $der = @(Get-ConfigsOcsp)[0].Cert
+  if ($der) { if ((Get-Sha256Hex $der) -cne "$($Est.ocsp.sha256)") { "certificado do responder nao e o vinculado no diario" } }
+  elseif ($null -ne $Est.ocsp -and $Est.ocsp.excluida -ne $true) { "responder sem o certificado vinculado no diario" }
+}
+function Test-DelegadoAgora($Est, $Ca, [byte[]]$CaDer) {
+  # Antes de cada avanco: configuracao, certificado e custodia da chave, relidos agora.
+  Test-ConfigVinculada $Est $Ca $CaDer; $c = @(Get-ConfigsOcsp)[0]; $k = Get-ChaveLida $Est.ocsp.thumb
+  if ($c.Erro -ne 0) { "responder com erro $($c.Erro)" }; if ($c.Cert) { Test-CertOcsp $c.Cert $CaDer }
+  if ($null -eq $k) { $script:SemChave } else { Test-ChaveVinculada $Est.ocsp $k; Test-ChaveOcsp $k }
+}
+$script:SemChave = "chave do delegado nao medida"
+function Test-ProvaAgora([string]$CaSha) { Test-Prova $script:OcspProva "$((Get-Content -Raw -LiteralPath $script:ArqF9g | ConvertFrom-Json).leaf.serial)" $CaSha }
 function Test-F9g($F) {
   # v3.2 aplicado (CDP/AIA http, delta 0) e a folha dele revogada no banco da CA.
   if (-not (Test-Path -LiteralPath $script:ArqF9g)) { return "F-9g: estado.json ausente" }
@@ -221,8 +298,7 @@ function Get-Contexto([string]$Acao) {
   Assert-SemDivergencia @(Test-RegrasAcl (Get-AclLocal $PSScriptRoot) "pasta de trabalho"
     Test-F9g $f; Test-DestinosAgora; Test-Recursos $est $f.Ca; Get-ResponderPronto; Test-Modelo (Get-ModeloOcsp); Test-CrlVigente (Get-CrlAtual $f.Ca.Config) $f.CaDer)
   if (@("Aia", "EmitirTeste", "Revogar") -ccontains $Acao) {
-    $c = @(Get-ConfigsOcsp)[0]
-    Assert-SemDivergencia @(Test-ConfigNossa $f.Ca $f.CaDer; if ($c.Erro -ne 0) { "responder com erro $($c.Erro)" }; Test-CertOcsp $c.Cert $f.CaDer; if ($Acao -ceq "Aia") { Test-Prova $script:OcspProva "$((Get-Content -Raw -LiteralPath $script:ArqF9g | ConvertFrom-Json).leaf.serial)" $f.CaSha256 })
+    Assert-SemDivergencia @(Test-DelegadoAgora $est $f.Ca $f.CaDer; if ($Acao -ceq "Aia") { Test-ProvaAgora $f.CaSha256 })
   }
   [void](Test-Http "HTTP-CRT" (Get-UrlPublicada $nomes.Crt) $nomes.Crt $f.CaDer); [void](Test-Http "HTTP-CRL" (Get-UrlPublicada $nomes.Crl) $nomes.Crl (Get-CrlAtual $f.Ca.Config))
   if ($script:Falhas -gt 0) { throw (Get-Recusa "CRT ou CRL por HTTP diferente da CA") }
@@ -244,15 +320,21 @@ function Invoke-OcspConfigurar($C) {
   Restart-OcspSvc
   for ($i = 0; $i -lt 24; $i++) { $cfg = @(Get-ConfigsOcsp)[0]; if ($cfg.Erro -eq 0 -and $cfg.Cert) { break }; Start-Sleep -Seconds 10 }
   if ($cfg.Erro -ne 0 -or -not $cfg.Cert) { Write-Linha FAIL "DELEGADO" "sem certificado em 240 s (erro $($cfg.Erro))"; return $false }
-  $x = New-X509 $cfg.Cert; $C.Est.ocsp = New-Object PSObject -Property @{ serial = (Format-Serial $x.SerialNumber); thumb = $x.Thumbprint; apagada = $false }; Save-Fase $C.Est
-  $d = @(Test-ConfigNossa $C.Ca $C.CaDer; Test-CertOcsp $cfg.Cert $C.CaDer); $k = Invoke-ChaveOcsp $x.Thumbprint
-  if ($null -eq $k) { Write-Linha NAO_MEDIDO "CHAVE" "chave do delegado nao localizada no servico OCSPSvc" } else { $d += @(Test-ChaveOcsp $k) }
-  foreach ($e in $d) { Write-Linha FAIL "DELEGADO" $e }
-  if ($null -eq $k -or $d.Count -gt 0) { return $false }
-  Write-Linha PASS "DELEGADO" "serial $($C.Est.ocsp.serial), so OCSPSigning, emitido pela CA, chave nao exportavel e restrita ao servico"; $true
+  # So entra no diario o delegado que esta CA emitiu DEPOIS do Publicar: o que ja existia nao e nosso.
+  $x = New-X509 $cfg.Cert; $sha = Get-Sha256Hex $cfg.Cert
+  if (@(Get-DelegadosVivos $C.Ca.Config) -cnotcontains $sha -or @($C.Est.delegados) -ccontains $sha) { Write-Linha FAIL "DELEGADO" "certificado do responder nao foi emitido por esta CA neste ciclo: sem vinculo no diario"; return $false }
+  $C.Est.ocsp = New-Object PSObject -Property @{ serial = (Format-Serial $x.SerialNumber); thumb = $x.Thumbprint; sha256 = $sha; publica = (Get-PubDoCert $x); chave = $null; excluida = $false; apagada = $false }; Save-Fase $C.Est
+  Set-VinculoChave $C.Est (Get-ChaveLida $x.Thumbprint)
+  $d = @(Test-DelegadoAgora $C.Est $C.Ca $C.CaDer)
+  foreach ($e in $d) { if ($e -ceq $script:SemChave) { Write-Linha NAO_MEDIDO "CHAVE" "chave do delegado nao localizada no servico OCSPSvc" } else { Write-Linha FAIL "DELEGADO" $e } }
+  if ($d.Count -gt 0) { return $false }
+  Write-Linha PASS "DELEGADO" "serial $($C.Est.ocsp.serial), so OCSPSigning, emitido pela CA, chave vinculada, nao exportavel, restrita ao servico e legivel por ele"; $true
 }
 function Invoke-OcspAia($C) {
-  if (-not (Set-Recurso $C.Est "CACertPublicationURLs" "gravado" { param($v) (Set-ValorCa $v @($v.gravado)).Rc })) { return $false }
+  if (-not (Set-Recurso $C.Est "CACertPublicationURLs" "gravado" { param($v)
+        # Custodia e frescor de novo, colados na escrita: o contexto os leu antes das conferencias por HTTP.
+        $d = @(@(Test-DelegadoAgora $C.Est $C.Ca $C.CaDer; Test-ProvaAgora $C.F.CaSha256) | Where-Object { $_ }); foreach ($x in $d) { Write-Linha FAIL "REVALIDA" "${x}: AIA nao gravado" }
+        if ($d.Count -gt 0) { 1 } else { (Set-ValorCa $v @($v.gravado)).Rc } })) { return $false }
   (Assert-DestinosAgora "CERTSVC" "reiniciar o CertSvc") -and (Restart-Ca $C.Est)
 }
 function Invoke-OcspEmitirTeste($C) {
@@ -299,9 +381,9 @@ function Invoke-OcspPasso([string]$Acao) {
   if (-not (Assert-Janela)) { return }
   $c = Get-Contexto $Acao
   if ($Acao -ceq "Publicar") {
-    New-PastaProtegida $script:Pasta; $script:Mutou = $true
+    $antes = [string[]]@(Get-DelegadosVivos $c.Ca.Config); New-PastaProtegida $script:Pasta; $script:Mutou = $true
     $vals = foreach ($n in @("CATemplates", "ConfigOcsp", "CACertPublicationURLs")) { $o = Get-Recurso $c.Ca $n; New-Object PSObject -Property @{ nome = $n; tipo = "multi"; original = $o; gravado = (Get-AlvoOcsp $n $o); situacao = "original" } }
-    $c.Est = New-Object PSObject -Property @{ versao = $script:Versao; host = $c.F.Computador; ca = $c.F.CaConfig; ca_sha256 = $c.F.CaSha256; criado_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"); fase = ""; valores = @($vals); ocsp = $null; leaf = $null }
+    $c.Est = New-Object PSObject -Property @{ versao = $script:Versao; host = $c.F.Computador; ca = $c.F.CaConfig; ca_sha256 = $c.F.CaSha256; criado_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"); fase = ""; valores = @($vals); delegados = $antes; ocsp = $null; leaf = $null }
   }
   Save-Fase $c.Est $script:Passos[$Acao][1]
   if (-not (& "Invoke-Ocsp$Acao" $c)) { return }
