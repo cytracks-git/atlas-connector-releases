@@ -216,7 +216,19 @@ function Get-CertsVivos([string]$Config) {
 }
 # --- leitura da chave: erro ou copia ambigua vira $null, e quem chama para ---
 function Invoke-NaChave([scriptblock]$Corpo) { try { $r = @(& $Corpo) } catch { Say "# chave: $(Format-Excecao $_)"; return }; $r }
-function Get-ChaveLida([string]$Thumb) { $k = @(Invoke-NaChave { Get-ChaveOcsp $Thumb } | Where-Object { $_ }); if (@($k | ForEach-Object { $_.Nome } | Sort-Object -Unique).Count -eq 1) { $k[0] } }
+function Get-RetratoChave($K) {
+  # Identidade completa e custodia, em texto de ordem fixa: o que diferir aqui e outra chave ou outra custodia.
+  $v = @(foreach ($n in @("Provedor", "Nome", "Arquivo", "Publica", "Maquina", "Exportavel", "AclLida", "SidServico", "SidAtivo")) { "$n=$($K.$n)" }) + @(foreach ($r in @($K.Regras)) { "$($r.Sid),$($r.Tipo),$($r.Mascara)" })
+  ConvertTo-Json -Compress ([string[]]$v)
+}
+function Get-ChaveLida([string]$Thumb) {
+  # Copias iguais em tudo valem por uma, e conferir a custodia de uma confere a de todas.
+  # Divergiu, nenhuma e escolhida: a ordem da enumeracao nao decide. Comparacao ordinal.
+  $k = @(Invoke-NaChave { Get-ChaveOcsp $Thumb } | Where-Object { $_ }); if ($k.Count -eq 0) { return }
+  $r = @($k | ForEach-Object { Get-RetratoChave $_ })
+  if (@($r | Where-Object { -not [string]::Equals($_, $r[0], [StringComparison]::Ordinal) }).Count -gt 0) { Say "# chave: $($k.Count) copias do delegado divergem em identidade ou custodia"; return }
+  $k[0]
+}
 function Get-DelegadosVivos([string]$Config) { foreach ($der in @(Get-CertsVivos $Config)) { if (@(Get-Ekus (New-X509 $der)) -ccontains $script:OidEkuOcsp) { Get-Sha256Hex $der } } }
 function Set-VinculoChave($Est, $K) {
   # So entra no diario a chave cuja publica e a do certificado ja vinculado.

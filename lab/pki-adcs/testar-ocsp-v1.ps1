@@ -228,5 +228,24 @@ Reset; Ate "Publicar"; $W.Chave = $null; [void](Rodar "Configurar"); $W.Chave = 
 Reset; Ate "Publicar"; $W.Chave = $null; [void](Rodar "Configurar"); $W.Chave = Chave -De "eku"; Caso "chave alheia lida depois nao entra no diario" "Desfazer" 1 "sem vinculo" -Mutou; $W.Chave = Chave; Caso "e a chave certa ainda desfaz" "Desfazer" 0 "DESFEITO" -Mutou
 Reset; Ate "Configurar"; $W.Db += Linha 41 (Ler "eku.der") 20; Caso "outro delegado vivo do ciclo conta como alheio" "Desfazer" 1 "FOLHAS" -Mutou
 Reset; $W.Db += Linha 18 (Ler "eku.der") 20; Ate "Configurar"; Caso "delegado anterior ao ciclo nao trava a volta" "Desfazer" 0 "DESFEITO" -Mutou; Confere "nem e revogado" ($W.Db[1].Disposicao -eq 20)
+# --- parecer CISO 8079045017: copias da chave que divergem, nas duas ordens ---
+$regra = { param($Campo, $Valor) $k = Chave; $k.Regras[2].$Campo = $Valor; $k }
+foreach ($c in @(@("provedor", { Com (Chave) "Provedor" "outro" }), @("nome", { Com (Chave) "Nome" "TE-resp" }), @("nome por caractere invisivel", { Com (Chave) "Nome" "te-resp$([char]0x200B)" }), @("arquivo", { Com (Chave) "Arquivo" "arq-outra" }), @("publica", { Com (Chave) "Publica" "00" }), @("escopo de maquina", { Com (Chave) "Maquina" $false }),
+    @("exportacao", { Chave $true }), @("leitura da DACL", { Com (Chave) "AclLida" $false }), @("SID do servico", { Com (Chave) "SidServico" "S-1-5-80-1" }), @("SID ativo", { Com (Chave) "SidAtivo" $false }), @("regra a mais", { Chave $false @("S-1-5-32-544", "S-1-5-18", $ocspSid, "S-1-5-32-545") }),
+    @("SID de regra", { & $regra "Sid" "S-1-5-32-545" }), @("tipo de regra", { & $regra "Tipo" "AccessDenied" }), @("mascara de regra", { & $regra "Mascara" ([long]0x20000) }))) {
+  Reset; $W.Ler = { Chave; & $c[1] }; $a = Get-ChaveLida "x"; $W.Ler = { & $c[1]; Chave }; $b = Get-ChaveLida "x"
+  Confere "copias que divergem em $($c[0]): nenhuma e escolhida" ($null -eq $a -and $null -eq $b) "boa antes: $($null -ne $a); boa depois: $($null -ne $b)"
+}
+foreach ($exp in $false, $true) {
+  foreach ($c in @(@("depois", { $W.Chave; Com (Chave $exp) "Provedor" "outro" }), @("antes", { Com (Chave $exp) "Provedor" "outro"; $W.Chave }))) {
+    $q = "copia de outro provedor $($c[0]) da boa, exportavel=$exp"
+    Reset; Ate "Publicar"; $W.Ler = $c[1]; Caso "Configurar para: $q" "Configurar" 3 "2 copias do delegado divergem[\s\S]*NAO_MEDIDO CHAVE" -Mutou; Confere "e nada entra no diario: $q" ($null -eq (Read-Estado).ocsp.chave -and (Read-Estado).fase -ceq "configurando")
+    Reset; Ate "Configurar"; $script:OcspProva = Prova; $W.Ler = $c[1]; Caso "Aia recusa: $q" "Aia" 2 "nao medida"
+    Reset; Ate "Configurar"; $script:OcspProva = Prova; $W.NoHttp = { $W.Ler = $c[1] }; Caso "Aia revalida antes de gravar: $q" "Aia" 1 "REVALIDA.*nao medida" -Mutou; Confere "sem -setreg nem restart: $q" ($W.Mut.Count -eq 0) (Mut)
+    Reset; Ate "Configurar"; $W.Ler = $c[1]; Caso "Desfazer para: $q" "Desfazer" 3 "NAO_MEDIDO CHAVE" -Mutou; Parado "nada revogado nem apagado: $q" ""
+  }
+}
+$W.Ler = $null; Caso "resolvida a ambiguidade, a volta termina" "Desfazer" 0 "DESFEITO" -Mutou
+Reset; $W.Ler = { if ($W.Chave) { $W.Chave; Chave } }; Ate "Revogar"; Caso "controle positivo: duas copias iguais nao param nenhum passo" "Desfazer" 0 "DESFEITO" -Mutou; Confere "e a chave foi apagada" ($null -eq $W.Chave)
 Confere "saida sem caminho, DN ou URL" ($script:Vaza.Count -eq 0) ($script:Vaza -join " | ")
 "# testes=$n falhas=$falhou"; if ($falhou) { exit 1 }

@@ -76,8 +76,9 @@ deste. Onde ele para:
   nao e o do diario. O responder fica no ar; trate com o H1 e rode de novo.
 - `FAIL RESPONDER` ou `FAIL CHAVE ... difere` (rc 1): configuracao, certificado ou
   chave mudou durante a volta. Configuracao do responder e modelo ficam.
-- `NAO_MEDIDO CHAVE` (rc 3): chave nao localizada, exclusao sem confirmacao do
-  provedor, ou ausencia nao confirmada pelo identificador. Configuracao do responder e
+- `NAO_MEDIDO CHAVE` (rc 3): chave nao localizada, copias do delegado que divergem em
+  identidade ou custodia (linha `# chave: N copias ... divergem`), exclusao sem confirmacao
+  do provedor, ou ausencia nao confirmada pelo identificador. Configuracao do responder e
   modelo ficam. Trate com o H1; rodar de novo retoma do que o diario confirmou. Queda
   entre apagar a chave e gravar o diario tambem para aqui: o script nao presume a
   destruicao.
